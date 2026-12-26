@@ -12,7 +12,7 @@ Bo cuc 3 phan:
   - Duoi phai: Anh xe di ra (+ nut < > xem lai)
 
 Nhan dien phuong tien (tuy chon): OpenCV DNN + YOLOX-s COCO (OpenCV Zoo,
-Apache-2.0) chi de ve khung / ghi loai xe (car, motorcycle, bus, truck).
+Apache-2.0) chi de ve khung / ghi loai xe (car, motorcycle, bus, truck, bicycle).
 Khong nhan dien bien so xe. Neu thieu model, app van chup anh va luu lich su.
 """
 
@@ -93,19 +93,28 @@ LEGACY_CSV_HEADERS = [
 MODEL_REL_PATH = os.path.join("models", "object_detection_yolox_2022nov.onnx")
 DETECTION_INPUT_SIZE = 640
 # COCO class id -> ten lop phuong tien duoc ho tro
-COCO_VEHICLE_CLASSES = {2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
+COCO_VEHICLE_CLASSES = {1: "bicycle", 2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
+# Nhan tieng Viet chi dung cho hien thi (CSV / lop noi bo van giu 'bicycle', 'car', 'motorcycle', 'bus', 'truck')
+VEHICLE_CLASS_VI = {
+    "bicycle": "Xe đạp",
+    "car": "Ô tô",
+    "motorcycle": "Xe máy",
+    "bus": "Xe buýt",
+    "truck": "Xe tải",
+}
 DETECTION_CONF_DEFAULT = 0.20
 DETECTION_CONF_MIN = 0.10
 DETECTION_CONF_MAX = 0.70
 DETECTION_NMS_THRESHOLD = 0.45
 DETECTION_COLORS = {
+    "bicycle": (0, 220, 220),
     "car": (0, 200, 0),
     "motorcycle": (255, 160, 0),
     "bus": (0, 140, 255),
     "truck": (200, 0, 200),
 }
-ENTRY_INFO_DEFAULT = "Ma the: -  |  Loai: -  |  Phuong tien: -  |  Gio vao: -"
-EXIT_INFO_DEFAULT = "Ma the: -  |  Loai: -  |  Phuong tien: -  |  Gio ra: -"
+ENTRY_INFO_DEFAULT = "Mã thẻ: -  |  Loại thẻ: -  |  Phương tiện: -  |  Giờ vào: -"
+EXIT_INFO_DEFAULT = "Mã thẻ: -  |  Loại thẻ: -  |  Phương tiện: -  |  Giờ ra: -"
 
 # --- CAMERA (mo + doc frame trong thread nen, khong goi Tk API) ---
 CAMERA_STATE_STOPPED = "stopped"
@@ -125,10 +134,29 @@ CARD_TYPES = {
     "6982010E": "NGAY",
     "F73F0012": "THANG",
 }
+# Nhan loai the chi dung cho hien thi (gia tri trong CSV / CARD_TYPES giu nguyen)
+CARD_TYPE_VI = {
+    "LUOT": "LƯỢT",
+    "NGAY": "NGÀY",
+    "THANG": "THÁNG",
+    "CHUA GAN": "CHƯA GÁN",
+}
 
 
 def get_card_type(uid: str) -> str:
     return CARD_TYPES.get(uid.strip().upper(), "CHUA GAN")
+
+
+def vehicle_label_vi(label: str) -> str:
+    """Doi nhan lop phuong tien noi bo ('car', ...) sang nhan tieng Viet de hien thi."""
+    key = str(label or "").strip()
+    return VEHICLE_CLASS_VI.get(key, VEHICLE_CLASS_VI.get(key.lower(), key))
+
+
+def card_type_label_vi(card_type: str) -> str:
+    """Doi loai the noi bo ('LUOT', ...) sang nhan tieng Viet co dau de hien thi."""
+    raw = str(card_type or "").strip()
+    return CARD_TYPE_VI.get(raw.upper(), raw)
 
 
 def _unique_path(path: str) -> str:
@@ -322,8 +350,8 @@ def decode_yolox_output(output, conf_threshold: float = DETECTION_CONF_DEFAULT,
                         input_size: int = DETECTION_INPUT_SIZE, original_size=None, ratio=None):
     """Giai ma output tho (1, 8400, 85) cua YOLOX-s COCO thanh list box phuong tien.
 
-    Chi giu car (2), motorcycle (3), bus (5), truck (7); cac lop khac (nguoi, xe dap...)
-    bi loai. Toa do box tra ve theo kich thuoc anh goc (x, y, w, h).
+    Chi giu bicycle (1), car (2), motorcycle (3), bus (5), truck (7); cac lop khac
+    (nguoi, cho, meo...) bi loai. Toa do box tra ve theo kich thuoc anh goc (x, y, w, h).
     """
     if np is None or output is None:
         return []
@@ -432,7 +460,7 @@ def draw_detections(frame, detections):
         except (TypeError, ValueError):
             score = 0.0
         color = DETECTION_COLORS.get(label, (0, 255, 0))
-        text = f"{label} {score:.2f}"
+        text = f"{vehicle_label_vi(label)} {score:.2f}"
         x2, y2 = x + w, y + h
         cv2.rectangle(frame, (x, y), (x2, y2), color, 2)
         ty = y - 6 if y - 6 > 16 else y + 18
@@ -442,7 +470,7 @@ def draw_detections(frame, detections):
 
 
 def summarize_detections(detections):
-    """Vi du: 'car x1, motorcycle x2' hoac 'khong thay xe'."""
+    """Vi du: 'Ô tô ×1, Xe máy ×2' hoac 'không thấy xe'."""
     counts = {}
     for det in detections or []:
         try:
@@ -451,42 +479,43 @@ def summarize_detections(detections):
             continue
         counts[label] = counts.get(label, 0) + 1
     if not counts:
-        return "khong thay xe"
-    order = [c for c in ("car", "motorcycle", "bus", "truck") if c in counts]
+        return "không thấy xe"
+    order = [c for c in ("car", "motorcycle", "bus", "truck", "bicycle") if c in counts]
     order += sorted(k for k in counts if k not in order)
-    return ", ".join(f"{label} x{counts[label]}" for label in order)
+    return ", ".join(f"{vehicle_label_vi(label)} ×{counts[label]}" for label in order)
 
 
 def summarize_detection_status(snapshot):
     """Chuoi trang thai ngan gon cho UI tu snapshot cua DetectionService."""
     if not isinstance(snapshot, dict):
-        return "Nhan dien: khong kha dung"
+        return "Nhận diện: không khả dụng"
     if snapshot.get("load_error"):
-        return "Nhan dien: khong tai duoc mo hinh (van chup anh binh thuong)"
+        return "Nhận diện: không tải được mô hình (vẫn chụp ảnh bình thường)"
     if not snapshot.get("loaded"):
-        return "Nhan dien: dang tai mo hinh..."
+        return "Nhận diện: đang tải mô hình..."
     if not snapshot.get("enabled"):
-        return "Nhan dien: tat"
+        return "Nhận diện: tắt"
     dets = snapshot.get("detections") or []
     if not dets:
-        return "Nhan dien: khong thay xe"
-    return f"Nhan dien: {summarize_detections(dets)} (tong {len(dets)})"
+        return "Nhận diện: không thấy xe"
+    return f"Nhận diện: {summarize_detections(dets)} (tổng {len(dets)})"
 
 
 def format_vehicle_info(record):
-    """Thong tin phuong tien de hien thi / ghi chu: 'car (0.87)' hoac '-'."""
+    """Thong tin phuong tien de hien thi: 'Ô tô (0.87)' hoac '-' (CSV van luu 'car')."""
     if not isinstance(record, dict):
         return "-"
     vtype = str(record.get("vehicle_type") or "").strip()
     if not vtype:
         return "-"
+    vtype_vi = vehicle_label_vi(vtype)
     conf = record.get("vehicle_confidence")
     try:
         if conf is not None and str(conf).strip() != "":
-            return f"{vtype} ({float(conf):.2f})"
+            return f"{vtype_vi} ({float(conf):.2f})"
     except (TypeError, ValueError):
         pass
-    return vtype
+    return vtype_vi
 
 
 class VehicleDetector:
@@ -494,7 +523,7 @@ class VehicleDetector:
 
     def __init__(self, model_path=None):
         if np is None:
-            raise RuntimeError("Thieu numpy")
+            raise RuntimeError("Thiếu numpy")
         self.model_path = model_path or resolve_model_path()
         if not os.path.exists(self.model_path):
             raise FileNotFoundError(self.model_path)
@@ -506,7 +535,7 @@ class VehicleDetector:
 
     def detect(self, frame, conf_threshold: float = DETECTION_CONF_DEFAULT):
         if frame is None:
-            raise ValueError("frame is None")
+            raise ValueError("Khung hình trống")
         padded, ratio = _letterbox_yolox(frame)
         blob = np.transpose(padded, (2, 0, 1))[np.newaxis, ...].astype(np.float32)
         with self._lock:
@@ -691,7 +720,7 @@ class CameraCaptureService:
                 ev.set()  # bao hieu moi phien cu dung
             if len(alive) >= CAMERA_MAX_WORKERS:
                 self._state = CAMERA_STATE_STOPPING
-                self._error = "Camera truoc chua dong xong - vui long thu lai sau vai giay."
+                self._error = "Camera trước chưa đóng xong - vui lòng thử lại sau vài giây."
                 self._frame = None
                 return False
             self._generation += 1
@@ -792,11 +821,11 @@ class CameraCaptureService:
             try:
                 capture = self._open_capture(source)
             except Exception as exc:
-                failure = f"Khong mo duoc {label}: {exc}"
+                failure = f"Không mở được {label}: {exc}"
             if capture is None or not self._is_opened(capture):
                 if not failure:
                     failure = (
-                        f"Khong mo duoc {label}. Kiem tra lai day cam / app Iriun / DroidCam / link Wi-Fi."
+                        f"Không mở được {label}. Kiểm tra lại dây cáp / ứng dụng Iriun / ứng dụng DroidCam / link Wi-Fi."
                     )
                 return
             with self._lock:
@@ -813,7 +842,7 @@ class CameraCaptureService:
                     ret, frame = capture.read()
                 except Exception as exc:
                     if not stop_evt.is_set():
-                        failure = f"Loi doc camera ({label}): {exc}"
+                        failure = f"Lỗi đọc camera ({label}): {exc}"
                     break
                 if stop_evt.is_set():
                     break
@@ -824,7 +853,7 @@ class CameraCaptureService:
                     failures += 1
                     if failures >= CAMERA_MAX_READ_FAILURES:
                         failure = (
-                            f"Camera khong tra ve hinh anh ({label}) - mat ket noi hoac nguon da dung."
+                            f"Camera không trả về hình ảnh ({label}) - mất kết nối hoặc nguồn đã dừng."
                         )
                         break
                     stop_evt.wait(CAMERA_READ_BACKOFF_SEC)  # tranh busy-spin khi nguon tra ve rong
@@ -839,7 +868,7 @@ class CameraCaptureService:
                         break
         except Exception as exc:
             if not stop_evt.is_set():
-                failure = f"Loi camera ({label}): {type(exc).__name__}: {exc}"
+                failure = f"Lỗi camera ({label}): {type(exc).__name__}: {exc}"
         finally:
             if capture is not None:
                 try:
@@ -852,7 +881,7 @@ class CameraCaptureService:
 class ParkingWebcamApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title(f"Ung dung Webcam Quan ly Gui xe - Nhom 6 (v{APP_VERSION})")
+        self.root.title(f"Ứng dụng Webcam Quản lý Gửi xe - Nhóm 6 (v{APP_VERSION})")
         self.root.geometry("1120x740")
         self.root.minsize(960, 640)
         self.root.configure(bg="#F3F4F6")
@@ -938,19 +967,19 @@ class ParkingWebcamApp:
         ).pack(side=tk.LEFT, padx=(0, 4))
 
         self.btn_serial = tk.Button(
-            top, text="Ket noi mach", command=self.toggle_serial, bg="#2563EB", fg="white",
+            top, text="Kết nối mạch", command=self.toggle_serial, bg="#2563EB", fg="white",
             font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=10, cursor="hand2"
         )
         self.btn_serial.pack(side=tk.LEFT, padx=(0, 14))
 
         # Cum Camera (Laptop/USB hoac Link dien thoai Wi-Fi)
         tk.Label(top, text="Camera:", bg="#1F2937", fg="#E5E7EB", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
-        self.cam_mode_var = tk.StringVar(value="Cam 0 (Laptop)")
+        self.cam_mode_var = tk.StringVar(value="Camera 0 (tích hợp)")
         self.cam_combo = ttk.Combobox(
             top,
             textvariable=self.cam_mode_var,
-            values=["Cam 0 (Laptop)", "Cam 1 (USB / DT)", "Cam 2 (USB / DT)", "Link DT (Wi-Fi)"],
-            width=16,
+            values=["Camera 0 (tích hợp)", "Camera 1 (USB / điện thoại)", "Camera 2 (USB / điện thoại)", "Điện thoại (Wi-Fi)"],
+            width=20,
             state="readonly",
         )
         self.cam_combo.pack(side=tk.LEFT, padx=(4, 4))
@@ -962,7 +991,7 @@ class ParkingWebcamApp:
         self.wifi_entry.pack(side=tk.LEFT, padx=(0, 4))
 
         self.btn_camera = tk.Button(
-            top, text="Bat cam", command=self._toggle_camera, bg="#059669", fg="white",
+            top, text="Bật camera", command=self._toggle_camera, bg="#059669", fg="white",
             font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=10, cursor="hand2"
         )
         self.btn_camera.pack(side=tk.LEFT, padx=(0, 12))
@@ -975,23 +1004,23 @@ class ParkingWebcamApp:
         self.slot_label.pack(side=tk.RIGHT)
 
         tk.Button(
-            top, text="Test RA", command=lambda: self.simulate_event(False), bg="#D97706", fg="white",
+            top, text="Thử RA", command=lambda: self.simulate_event(False), bg="#D97706", fg="white",
             font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=8, cursor="hand2"
         ).pack(side=tk.RIGHT, padx=(4, 8))
 
         tk.Button(
-            top, text="Test VAO", command=lambda: self.simulate_event(True), bg="#0284C7", fg="white",
+            top, text="Thử VÀO", command=lambda: self.simulate_event(True), bg="#0284C7", fg="white",
             font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=8, cursor="hand2"
         ).pack(side=tk.RIGHT, padx=(4, 0))
 
         self.btn_refresh = tk.Button(
-            top, text="Lam moi", command=self.refresh_all, bg="#4B5563", fg="white",
+            top, text="Làm mới", command=self.refresh_all, bg="#4B5563", fg="white",
             font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=10, cursor="hand2"
         )
         self.btn_refresh.pack(side=tk.RIGHT, padx=(4, 0))
 
         # Thanh trang thai nho
-        self.status_var = tk.StringVar(value="San sang. Chua ket noi Arduino (co the bam Test VAO / Test RA).")
+        self.status_var = tk.StringVar(value="Sẵn sàng. Chưa kết nối Arduino (có thể bấm Thử VÀO / Thử RA).")
         status_bar = tk.Label(
             self.root, textvariable=self.status_var, bg="#E5E7EB", fg="#111827",
             anchor=tk.W, padx=12, pady=4, font=("Segoe UI", 9)
@@ -1010,7 +1039,7 @@ class ParkingWebcamApp:
         cam_card = tk.Frame(main, bg="white", bd=1, relief=tk.SOLID, padx=10, pady=8)
         cam_card.grid(row=0, column=0, columnspan=2, sticky="nsew", pady=(0, 10))
         tk.Label(
-            cam_card, text="CAMERA TRUC TIEP", bg="white", fg="#111827",
+            cam_card, text="CAMERA TRỰC TIẾP", bg="white", fg="#111827",
             font=("Segoe UI", 10, "bold")
         ).pack(anchor=tk.CENTER, pady=(0, 6))
 
@@ -1018,12 +1047,12 @@ class ParkingWebcamApp:
         det_bar = tk.Frame(cam_card, bg="white")
         det_bar.pack(fill=tk.X, pady=(0, 4))
         tk.Checkbutton(
-            det_bar, text="Nhan dien phuong tien", variable=self.detection_enabled_var,
+            det_bar, text="Nhận diện phương tiện", variable=self.detection_enabled_var,
             command=self._on_detection_toggle, bg="white", activebackground="white",
             font=("Segoe UI", 9), cursor="hand2"
         ).pack(side=tk.LEFT)
         tk.Label(
-            det_bar, text="Nguong tin cay:", bg="white", fg="#374151", font=("Segoe UI", 9)
+            det_bar, text="Ngưỡng tin cậy:", bg="white", fg="#374151", font=("Segoe UI", 9)
         ).pack(side=tk.LEFT, padx=(12, 2))
         self.detect_threshold_scale = tk.Scale(
             det_bar, from_=DETECTION_CONF_MIN, to=DETECTION_CONF_MAX, resolution=0.05,
@@ -1032,13 +1061,13 @@ class ParkingWebcamApp:
             bg="white", highlightthickness=0, font=("Segoe UI", 8), cursor="hand2"
         )
         self.detect_threshold_scale.pack(side=tk.LEFT)
-        self.detect_summary_var = tk.StringVar(value="Nhan dien: dang tai mo hinh...")
+        self.detect_summary_var = tk.StringVar(value="Nhận diện: đang tải mô hình...")
         tk.Label(
             det_bar, textvariable=self.detect_summary_var, bg="white", fg="#111827",
             font=("Segoe UI", 9, "bold")
         ).pack(side=tk.LEFT, padx=(12, 0))
 
-        self.live_canvas = tk.Label(cam_card, bg="#111827", text="Dang mo camera...", fg="#9CA3AF")
+        self.live_canvas = tk.Label(cam_card, bg="#111827", text="Đang mở camera...", fg="#9CA3AF")
         self.live_canvas.pack(fill=tk.BOTH, expand=True)
 
         # PHAN 2: DUOI TRAI - XE DI VAO
@@ -1048,19 +1077,19 @@ class ParkingWebcamApp:
         header_in = tk.Frame(entry_card, bg="white")
         header_in.pack(fill=tk.X, pady=(0, 4))
         tk.Label(
-            header_in, text="ANH XE DI VAO", bg="white", fg="#059669",
+            header_in, text="ẢNH XE ĐI VÀO", bg="white", fg="#059669",
             font=("Segoe UI", 10, "bold")
         ).pack(side=tk.LEFT)
         tk.Label(
-            header_in, text="Bam < > de xem lai", bg="white", fg="#6B7280", font=("Segoe UI", 8)
+            header_in, text="Bấm < > để xem lại", bg="white", fg="#6B7280", font=("Segoe UI", 8)
         ).pack(side=tk.LEFT, padx=(8, 0))
         tk.Button(
-            header_in, text="Mo thu muc", command=lambda: self._open_folder(DIR_ENTRY),
+            header_in, text="Mở thư mục", command=lambda: self._open_folder(DIR_ENTRY),
             bg="#F3F4F6", fg="#374151", relief=tk.FLAT, font=("Segoe UI", 8), cursor="hand2"
         ).pack(side=tk.RIGHT)
 
         self.entry_img_label = tk.Label(
-            entry_card, bg="#111827", text="Chua co anh xe vao", fg="#9CA3AF", height=11
+            entry_card, bg="#111827", text="Chưa có ảnh xe vào", fg="#9CA3AF", height=11
         )
         self.entry_img_label.pack(fill=tk.BOTH, expand=True)
 
@@ -1079,7 +1108,7 @@ class ParkingWebcamApp:
         )
         tk.Button(nav_in, text=">", width=4, command=lambda: self._step_entry(1)).pack(side=tk.RIGHT)
         tk.Button(
-            nav_in, text="Xoa anh", command=self._delete_entry_image, bg="#DC2626", fg="white",
+            nav_in, text="Xóa ảnh", command=self._delete_entry_image, bg="#DC2626", fg="white",
             font=("Segoe UI", 8, "bold"), relief=tk.FLAT, padx=8, cursor="hand2"
         ).pack(side=tk.RIGHT, padx=(0, 6))
 
@@ -1090,19 +1119,19 @@ class ParkingWebcamApp:
         header_out = tk.Frame(exit_card, bg="white")
         header_out.pack(fill=tk.X, pady=(0, 4))
         tk.Label(
-            header_out, text="ANH XE DI RA", bg="white", fg="#D97706",
+            header_out, text="ẢNH XE ĐI RA", bg="white", fg="#D97706",
             font=("Segoe UI", 10, "bold")
         ).pack(side=tk.LEFT)
         tk.Label(
-            header_out, text="Bam < > de xem lai", bg="white", fg="#6B7280", font=("Segoe UI", 8)
+            header_out, text="Bấm < > để xem lại", bg="white", fg="#6B7280", font=("Segoe UI", 8)
         ).pack(side=tk.LEFT, padx=(8, 0))
         tk.Button(
-            header_out, text="Mo thu muc", command=lambda: self._open_folder(DIR_EXIT),
+            header_out, text="Mở thư mục", command=lambda: self._open_folder(DIR_EXIT),
             bg="#F3F4F6", fg="#374151", relief=tk.FLAT, font=("Segoe UI", 8), cursor="hand2"
         ).pack(side=tk.RIGHT)
 
         self.exit_img_label = tk.Label(
-            exit_card, bg="#111827", text="Chua co anh xe ra", fg="#9CA3AF", height=11
+            exit_card, bg="#111827", text="Chưa có ảnh xe ra", fg="#9CA3AF", height=11
         )
         self.exit_img_label.pack(fill=tk.BOTH, expand=True)
 
@@ -1121,7 +1150,7 @@ class ParkingWebcamApp:
         )
         tk.Button(nav_out, text=">", width=4, command=lambda: self._step_exit(1)).pack(side=tk.RIGHT)
         tk.Button(
-            nav_out, text="Xoa anh", command=self._delete_exit_image, bg="#DC2626", fg="white",
+            nav_out, text="Xóa ảnh", command=self._delete_exit_image, bg="#DC2626", fg="white",
             font=("Segoe UI", 8, "bold"), relief=tk.FLAT, padx=8, cursor="hand2"
         ).pack(side=tk.RIGHT, padx=(0, 6))
 
@@ -1147,7 +1176,7 @@ class ParkingWebcamApp:
 
     # ---------------- QUAN LY CAMERA ----------------
     def _on_cam_mode_change(self, _event=None):
-        if self.cam_mode_var.get() == "Link DT (Wi-Fi)":
+        if self.cam_mode_var.get() == "Điện thoại (Wi-Fi)":
             self.wifi_entry.configure(state=tk.NORMAL)
         else:
             self.wifi_entry.configure(state=tk.DISABLED)
@@ -1158,9 +1187,9 @@ class ParkingWebcamApp:
             return
         try:
             if running:
-                btn.configure(text="Tat cam", bg="#DC2626")
+                btn.configure(text="Tắt camera", bg="#DC2626")
             else:
-                btn.configure(text="Bat cam", bg="#059669")
+                btn.configure(text="Bật camera", bg="#059669")
         except Exception:
             pass
 
@@ -1183,37 +1212,37 @@ class ParkingWebcamApp:
             self.current_frame = None
         self.tk_live_img = None
         mode = self.cam_mode_var.get()
-        if mode == "Link DT (Wi-Fi)":
+        if mode == "Điện thoại (Wi-Fi)":
             source = self.wifi_url_var.get().strip()
             if not source or "192.168.1.x" in source:
-                self.status_var.set("Hay nhap dung dia chi video tu app IP Webcam tren dien thoai.")
-                self.live_canvas.configure(image="", text="Nhap link IP Webcam roi bam Bat cam")
+                self.status_var.set("Hãy nhập đúng địa chỉ video từ ứng dụng IP Webcam trên điện thoại.")
+                self.live_canvas.configure(image="", text="Nhập địa chỉ video IP Webcam rồi bấm Bật camera")
                 self._set_camera_button(running=False)
                 return False
-        elif mode == "Cam 1 (USB / DT)":
+        elif mode == "Camera 1 (USB / điện thoại)":
             source = 1
-        elif mode == "Cam 2 (USB / DT)":
+        elif mode == "Camera 2 (USB / điện thoại)":
             source = 2
         else:
             source = 0
 
-        self.live_canvas.configure(image="", text=f"Dang mo camera: {mode}...")
-        self.status_var.set(f"Dang mo camera: {mode}...")
+        self.live_canvas.configure(image="", text=f"Đang mở camera: {mode}...")
+        self.status_var.set(f"Đang mở camera: {mode}...")
         accepted = False
         service = getattr(self, "camera_service", None)
         if service is not None:
             try:
                 accepted = bool(service.start(source, mode))
             except Exception as exc:
-                self.status_var.set(f"Loi: Khong mo duoc camera: {exc}")
+                self.status_var.set(f"Lỗi: Không mở được camera: {exc}")
                 accepted = False
         if not accepted:
             self._set_camera_button(running=False)
             self.live_canvas.configure(
                 image="",
-                text="Camera truoc chua dong xong.\nVui long doi vai giay roi bam Bat cam lai.",
+                text="Camera trước chưa đóng xong.\nVui lòng đợi vài giây rồi bấm Bật camera lại.",
             )
-            self.status_var.set("Camera truoc chua dong xong - vui long thu lai sau vai giay.")
+            self.status_var.set("Camera trước chưa đóng xong - vui lòng thử lại sau vài giây.")
             return False
         self._set_camera_button(running=True)
         self._cam_ui_state = CAMERA_STATE_OPENING
@@ -1231,11 +1260,11 @@ class ParkingWebcamApp:
             self.current_frame = None
         self.tk_live_img = None
         try:
-            self.live_canvas.configure(image="", text="Camera da tat.\nBam Bat cam de mo lai.")
+            self.live_canvas.configure(image="", text="Camera đã tắt.\nBấm Bật camera để mở lại.")
         except Exception:
             pass
         self._set_camera_button(running=False)
-        self.status_var.set("Da tat camera.")
+        self.status_var.set("Đã tắt camera.")
 
     def _update_camera_state_ui(self, snap):
         """Cap nhat UI theo trang thai camera (moi chuyen trang thai chi bao 1 lan)."""
@@ -1249,7 +1278,7 @@ class ParkingWebcamApp:
         if state == CAMERA_STATE_OPENING:
             if last != CAMERA_STATE_OPENING:
                 self._set_camera_button(running=True)
-                text = f"Dang mo camera: {mode}..." if mode else "Dang mo camera..."
+                text = f"Đang mở camera: {mode}..." if mode else "Đang mở camera..."
                 self.live_canvas.configure(image="", text=text)
                 self.status_var.set(text)
                 with self.frame_lock:
@@ -1259,12 +1288,12 @@ class ParkingWebcamApp:
             return
         if state == CAMERA_STATE_ERROR:
             if last != CAMERA_STATE_ERROR or getattr(self, "_cam_ui_error", "") != error:
-                msg = error or "Khong mo duoc camera."
+                msg = error or "Không mở được camera."
                 self.live_canvas.configure(
-                    image="", text=f"{msg}\nKiem tra lai day cam / app Iriun / DroidCam / link Wi-Fi."
+                    image="", text=f"{msg}\nKiểm tra lại dây cáp / ứng dụng Iriun / ứng dụng DroidCam / link Wi-Fi."
                 )
                 self.status_var.set(
-                    msg if (msg.startswith("Loi") or msg.startswith("Khong")) else f"Loi camera: {msg}"
+                    msg if (msg.startswith("Lỗi") or msg.startswith("Không")) else f"Lỗi camera: {msg}"
                 )
                 self._set_camera_button(running=False)
                 with self.frame_lock:
@@ -1276,14 +1305,14 @@ class ParkingWebcamApp:
         if state == CAMERA_STATE_STOPPING:
             if last != CAMERA_STATE_STOPPING or (error and getattr(self, "_cam_ui_error", "") != error):
                 self._set_camera_button(running=False)
-                self.status_var.set(error or "Dang tat camera...")
+                self.status_var.set(error or "Đang tắt camera...")
                 self._cam_ui_error = error
                 self._cam_ui_state = CAMERA_STATE_STOPPING
             return
         if last != CAMERA_STATE_STOPPED:
             self._set_camera_button(running=False)
-            self.live_canvas.configure(image="", text="Camera da tat.\nBam Bat cam de mo lai.")
-            self.status_var.set("Da tat camera.")
+            self.live_canvas.configure(image="", text="Camera đã tắt.\nBấm Bật camera để mở lại.")
+            self.status_var.set("Đã tắt camera.")
             with self.frame_lock:
                 self.current_frame = None
             self.tk_live_img = None
@@ -1327,7 +1356,7 @@ class ParkingWebcamApp:
                 if getattr(self, "_cam_ui_state", None) != CAMERA_STATE_STREAMING:
                     self._set_camera_button(running=True)
                     mode = snap.get("mode") or ""
-                    self.status_var.set(f"Dang hoat dong voi {mode}." if mode else "Camera dang hoat dong.")
+                    self.status_var.set(f"Đang hoạt động với {mode}." if mode else "Camera đang hoạt động.")
                     self._cam_ui_error = ""
                     self._cam_ui_state = CAMERA_STATE_STREAMING
             else:
@@ -1358,7 +1387,7 @@ class ParkingWebcamApp:
         if not HAS_SERIAL:
             self.com_combo["values"] = []
             if announce_missing:
-                self.status_var.set("Chua cai pyserial (chay: pip install pyserial). Van test duoc camera.")
+                self.status_var.set("Chưa cài pyserial (chạy: pip install pyserial). Vẫn thử được camera.")
             return
         ports = [p.device for p in serial.tools.list_ports.comports()]
         self.com_combo["values"] = ports
@@ -1380,7 +1409,7 @@ class ParkingWebcamApp:
         try:
             self._refresh_com_ports(announce_missing=False)
         except Exception as exc:
-            com_note = f" | Loi quet COM: {exc}"
+            com_note = f" | Lỗi quét cổng COM: {exc}"
 
         service = getattr(self, "detection_service", None)
         snapshot = None
@@ -1405,35 +1434,35 @@ class ParkingWebcamApp:
             cam_mode_var = getattr(self, "cam_mode_var", None)
             cam_mode = cam_mode_var.get() if cam_mode_var is not None else ""
         if cam_name == CAMERA_STATE_STREAMING:
-            cam_state = f"Camera: dang hoat dong ({cam_mode})" if cam_mode else "Camera: dang hoat dong"
+            cam_state = f"Camera: đang hoạt động ({cam_mode})" if cam_mode else "Camera: đang hoạt động"
         elif cam_name == CAMERA_STATE_OPENING:
-            cam_state = "Camera: dang mo..."
+            cam_state = "Camera: đang mở..."
         elif cam_name == CAMERA_STATE_STOPPING:
-            cam_state = "Camera: dang tat..."
+            cam_state = "Camera: đang tắt..."
         elif cam_name == CAMERA_STATE_ERROR:
-            cam_state = f"Camera: loi ({cam_snap.get('error') or 'khong ro'})"
+            cam_state = f"Camera: lỗi ({cam_snap.get('error') or 'không rõ'})"
         else:
-            cam_state = "Camera: chua bat"
+            cam_state = "Camera: chưa bật"
 
         if not HAS_SERIAL:
-            serial_state = "Arduino: chua cai pyserial"
+            serial_state = "Arduino: chưa cài pyserial"
         elif getattr(self, "serial_running", False):
             com_var = getattr(self, "com_var", None)
             port = com_var.get() if com_var is not None else ""
-            serial_state = f"Arduino: da ket noi ({port})" if port else "Arduino: da ket noi"
+            serial_state = f"Arduino: đã kết nối ({port})" if port else "Arduino: đã kết nối"
         else:
-            serial_state = "Arduino: chua ket noi"
+            serial_state = "Arduino: chưa kết nối"
 
         if history_ok:
-            hist_state = f"{len(self.entry_records)} anh vao, {len(self.exit_records)} anh ra"
+            hist_state = f"{len(self.entry_records)} ảnh vào, {len(self.exit_records)} ảnh ra"
         else:
-            hist_state = f"khong doc duoc CSV lich su ({getattr(self, 'history_load_error', '') or 'loi khong ro'})"
+            hist_state = f"không đọc được CSV lịch sử ({getattr(self, 'history_load_error', '') or 'lỗi không rõ'})"
         try:
             self._update_slot_label()
         except Exception:
             pass
         self.status_var.set(
-            f"Da lam moi - Lich su anh: {hist_state} | {cam_state} | {serial_state} | {model_state}{com_note}"
+            f"Đã làm mới - Lịch sử ảnh: {hist_state} | {cam_state} | {serial_state} | {model_state}{com_note}"
         )
 
     def toggle_serial(self):
@@ -1444,22 +1473,22 @@ class ParkingWebcamApp:
 
     def _connect_serial(self):
         if not HAS_SERIAL:
-            messagebox.showwarning("Thieu thu vien", "Chua cai pyserial. Hay chay: pip install pyserial")
+            messagebox.showwarning("Thiếu thư viện", "Chưa cài pyserial. Hãy chạy: pip install pyserial")
             return
         port = self.com_var.get().strip()
         if not port:
-            messagebox.showinfo("Chon cong COM", "Hay cam Arduino va chon cong COM truoc khi ket noi.")
+            messagebox.showinfo("Chọn cổng COM", "Hãy cắm Arduino và chọn cổng COM trước khi kết nối.")
             return
         try:
             self.serial_conn = serial.Serial(port, BAUD_RATE, timeout=1)
             time.sleep(1.5)  # Cho Arduino Uno khoi dong lai sau khi mo cong COM
         except Exception as exc:
-            messagebox.showerror("Loi ket noi", f"Khong mo duoc {port}:\n{exc}")
+            messagebox.showerror("Lỗi kết nối", f"Không mở được {port}:\n{exc}")
             return
 
         self.serial_running = True
-        self.btn_serial.configure(text="Ngat ket noi", bg="#DC2626")
-        self.status_var.set(f"Da ket noi Arduino tai {port} ({BAUD_RATE} baud).")
+        self.btn_serial.configure(text="Ngắt kết nối", bg="#DC2626")
+        self.status_var.set(f"Đã kết nối Arduino tại {port} ({BAUD_RATE} baud).")
         threading.Thread(target=self._serial_reader_loop, daemon=True).start()
 
     def _disconnect_serial(self):
@@ -1470,8 +1499,8 @@ class ParkingWebcamApp:
             except Exception:
                 pass
             self.serial_conn = None
-        self.btn_serial.configure(text="Ket noi mach", bg="#2563EB")
-        self.status_var.set("Da ngat ket noi Arduino.")
+        self.btn_serial.configure(text="Kết nối mạch", bg="#2563EB")
+        self.status_var.set("Đã ngắt kết nối Arduino.")
 
     def _serial_reader_loop(self):
         conn = self.serial_conn
@@ -1495,7 +1524,7 @@ class ParkingWebcamApp:
                 ev_type, uid, time_str = self.event_queue.get_nowait()
                 if ev_type == "DISCONNECT":
                     self._disconnect_serial()
-                    self.status_var.set("Mat ket noi voi Arduino.")
+                    self.status_var.set("Mất kết nối với Arduino.")
                 elif ev_type == "ENTRY":
                     self._capture_and_save(is_entry=True, uid=uid, time_str=time_str)
                 elif ev_type == "EXIT":
@@ -1519,7 +1548,7 @@ class ParkingWebcamApp:
             frame = None if self.current_frame is None else self.current_frame.copy()
 
         if frame is None:
-            self.status_var.set("Chua co hinh anh tu camera de chup! Hay bam Bat cam truoc.")
+            self.status_var.set("Chưa có hình ảnh từ camera để chụp! Hãy bấm Bật camera trước.")
             return False
 
         card_type = get_card_type(uid)
@@ -1546,7 +1575,9 @@ class ParkingWebcamApp:
                         frame = draw_detections(frame.copy(), detections)
                 except (TypeError, ValueError, AttributeError):
                     vehicle_type, vehicle_confidence = "", ""
-        vehicle_suffix = f" | Xe: {vehicle_type} ({vehicle_confidence})" if vehicle_type else ""
+        vehicle_suffix = (
+            f" | Xe: {vehicle_label_vi(vehicle_type)} ({vehicle_confidence})" if vehicle_type else ""
+        )
 
         os.makedirs(folder, exist_ok=True)
         image_path = build_unique_image_path(folder, tag, uid)
@@ -1563,7 +1594,7 @@ class ParkingWebcamApp:
             except OSError:
                 pass
             self.status_var.set(
-                f"Loi: Khong luu duoc anh cho the {uid}. Chua ghi nhan su kien {event_name}."
+                f"Lỗi: Không lưu được ảnh cho thẻ {uid}. Chưa ghi nhận sự kiện {event_name}."
             )
             return False
 
@@ -1574,7 +1605,7 @@ class ParkingWebcamApp:
                     event_name, uid, card_type, time_str, image_path, vehicle_type, vehicle_confidence
                 ])
         except OSError as exc:
-            self.status_var.set(f"Da luu anh {filename} nhung khong ghi duoc lich su CSV: {exc}")
+            self.status_var.set(f"Đã lưu ảnh {filename} nhưng không ghi được lịch sử CSV: {exc}")
             return False
 
         record = {
@@ -1591,7 +1622,9 @@ class ParkingWebcamApp:
             self.entry_idx = len(self.entry_records) - 1
             self.parked_uids.add(uid)
             self._show_entry_record()
-            self.status_var.set(f"Da chup xe VAO - The {uid} ({card_type}) -> {filename}{vehicle_suffix}")
+            self.status_var.set(
+                f"Đã chụp xe VÀO - Thẻ {uid} ({card_type_label_vi(card_type)}) -> {filename}{vehicle_suffix}"
+            )
         else:
             self.exit_records.append(record)
             self.exit_idx = len(self.exit_records) - 1
@@ -1604,11 +1637,11 @@ class ParkingWebcamApp:
                 self.entry_idx = matched_idx
                 self._show_entry_record()
                 self.status_var.set(
-                    f"Da chup xe RA - The {uid} ({card_type}){vehicle_suffix} | Da doi chieu anh luc VAO."
+                    f"Đã chụp xe RA - Thẻ {uid} ({card_type_label_vi(card_type)}){vehicle_suffix} | Đã đối chiếu ảnh lúc VÀO."
                 )
             else:
                 self.status_var.set(
-                    f"Da chup xe RA - The {uid} ({card_type}){vehicle_suffix} | Chua tim thay anh luc VAO."
+                    f"Đã chụp xe RA - Thẻ {uid} ({card_type_label_vi(card_type)}){vehicle_suffix} | Chưa tìm thấy ảnh lúc VÀO."
                 )
 
         self._update_slot_label()
@@ -1631,10 +1664,10 @@ class ParkingWebcamApp:
     def _reset_panel(self, prefix: str):
         """Dua 1 khung anh lich su ('entry' | 'exit') ve trang thai trong (neu UI da duoc tao)."""
         if prefix == "entry":
-            info_default, empty_text = ENTRY_INFO_DEFAULT, "Chua co anh xe vao"
+            info_default, empty_text = ENTRY_INFO_DEFAULT, "Chưa có ảnh xe vào"
             self.tk_entry_img = None
         else:
-            info_default, empty_text = EXIT_INFO_DEFAULT, "Chua co anh xe ra"
+            info_default, empty_text = EXIT_INFO_DEFAULT, "Chưa có ảnh xe ra"
             self.tk_exit_img = None
         counter = getattr(self, f"{prefix}_counter_var", None)
         if counter is not None:
@@ -1688,7 +1721,7 @@ class ParkingWebcamApp:
                         self.parked_uids.discard(rec["uid"])
         except (OSError, csv.Error) as exc:
             self.history_load_error = str(exc)
-            self.status_var.set(f"Khong doc duoc lich su CSV: {exc}")
+            self.status_var.set(f"Không đọc được lịch sử CSV: {exc}")
             self._update_slot_label()
             return False
 
@@ -1714,8 +1747,8 @@ class ParkingWebcamApp:
         if frame is not None:
             self._render_cv_image(frame, self.entry_img_label, target="entry")
         self.entry_info_var.set(
-            f"Ma the: {rec['uid']}  |  Loai: {rec['card_type']}  |  "
-            f"Phuong tien: {format_vehicle_info(rec)}  |  Gio vao: {rec['time']}"
+            f"Mã thẻ: {rec['uid']}  |  Loại thẻ: {card_type_label_vi(rec['card_type'])}  |  "
+            f"Phương tiện: {format_vehicle_info(rec)}  |  Giờ vào: {rec['time']}"
         )
         self.entry_counter_var.set(f"{self.entry_idx + 1} / {len(self.entry_records)}")
 
@@ -1728,8 +1761,8 @@ class ParkingWebcamApp:
         if frame is not None:
             self._render_cv_image(frame, self.exit_img_label, target="exit")
         self.exit_info_var.set(
-            f"Ma the: {rec['uid']}  |  Loai: {rec['card_type']}  |  "
-            f"Phuong tien: {format_vehicle_info(rec)}  |  Gio ra: {rec['time']}"
+            f"Mã thẻ: {rec['uid']}  |  Loại thẻ: {card_type_label_vi(rec['card_type'])}  |  "
+            f"Phương tiện: {format_vehicle_info(rec)}  |  Giờ ra: {rec['time']}"
         )
         self.exit_counter_var.set(f"{self.exit_idx + 1} / {len(self.exit_records)}")
 
@@ -1804,38 +1837,39 @@ class ParkingWebcamApp:
         idx = self.entry_idx if is_entry else self.exit_idx
         event_name = "ENTRY" if is_entry else "EXIT"
         tag = "VAO" if is_entry else "RA"
+        tag_vi = "VÀO" if is_entry else "RA"
         if not records or idx < 0 or idx >= len(records):
-            self.status_var.set("Khong co anh nao dang chon de xoa.")
+            self.status_var.set("Không có ảnh nào đang chọn để xóa.")
             return False
         rec = records[idx]
         image_path = str(rec.get("path") or "")
         filename = os.path.basename(image_path) or image_path
         image_exists = bool(image_path) and os.path.exists(image_path)
         detail = (
-            f"Xoa anh da chon?\n\n"
-            f"Su kien: {tag} ({event_name})\n"
-            f"Ma the: {rec.get('uid', '')}\n"
-            f"Loai the: {rec.get('card_type', '')}\n"
-            f"Thoi gian: {rec.get('time', '')}\n"
-            f"Phuong tien: {format_vehicle_info(rec)}\n"
-            f"File: {image_path}\n\n"
+            f"Xóa ảnh đã chọn?\n\n"
+            f"Sự kiện: {tag_vi} ({event_name})\n"
+            f"Mã thẻ: {rec.get('uid', '')}\n"
+            f"Loại thẻ: {card_type_label_vi(rec.get('card_type', ''))}\n"
+            f"Thời gian: {rec.get('time', '')}\n"
+            f"Phương tiện: {format_vehicle_info(rec)}\n"
+            f"Tệp ảnh: {image_path}\n\n"
         )
         if image_exists:
             detail += (
-                "Chi anh nay va dong lich su CSV tuong ung bi xoa vinh vien (khong the hoan tac).\n"
-                "Cac anh khac va su kien VAO/RA lien quan duoc giu nguyen."
+                "Chỉ ảnh này và dòng lịch sử CSV tương ứng bị xóa vĩnh viễn (không thể hoàn tác).\n"
+                "Các ảnh khác và sự kiện VÀO/RA liên quan được giữ nguyên."
             )
         else:
             detail += (
-                "File anh khong con ton tai tren dia; chi dong lich su CSV tuong ung se bi xoa.\n"
-                "Cac dong lich su khac duoc giu nguyen."
+                "Tệp ảnh không còn tồn tại trên đĩa; chỉ dòng lịch sử CSV tương ứng sẽ bị xóa.\n"
+                "Các dòng lịch sử khác được giữ nguyên."
             )
         try:
-            confirmed = messagebox.askyesno("Xoa anh", detail)
+            confirmed = messagebox.askyesno("Xóa ảnh", detail)
         except Exception:
             confirmed = False
         if not confirmed:
-            self.status_var.set("Da huy xoa anh.")
+            self.status_var.set("Đã hủy xóa ảnh.")
             return False
 
         # 1) Doc CSV, tim dung dong (event + duong dan chuan hoa), backup va ghi lai atomic.
@@ -1847,7 +1881,7 @@ class ParkingWebcamApp:
             text = raw_bytes.decode("utf-8-sig", errors="replace")
             rows = list(csv.reader(io.StringIO(text, newline="")))
             if not rows:
-                raise ValueError("File CSV lich su rong")
+                raise ValueError("Tệp CSV lịch sử trống")
             header = [str(cell).strip().lower() for cell in rows[0]]
             try:
                 ev_col = header.index("event")
@@ -1867,7 +1901,7 @@ class ParkingWebcamApp:
                 match_i = i
                 break
             if match_i < 0:
-                raise ValueError("Khong tim thay dong CSV khop voi anh da chon")
+                raise ValueError("Không tìm thấy dòng CSV khớp với ảnh đã chọn")
             new_rows = rows[:match_i] + rows[match_i + 1:]
             os.makedirs(os.path.dirname(os.path.abspath(HISTORY_CSV)), exist_ok=True)
             backup_path = _unique_path(f"{HISTORY_CSV}.bak_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
@@ -1888,7 +1922,7 @@ class ParkingWebcamApp:
                 raise
         except Exception as exc:
             self.status_var.set(
-                f"Loi: Khong cap nhat duoc lich su CSV, chua xoa anh {filename}: {exc}"
+                f"Lỗi: Không cập nhật được lịch sử CSV, chưa xóa ảnh {filename}: {exc}"
             )
             return False
 
@@ -1901,12 +1935,12 @@ class ParkingWebcamApp:
             except OSError as exc:
                 if self._restore_csv_bytes(raw_bytes, backup_path):
                     self.status_var.set(
-                        f"Loi: Khong xoa duoc file anh {filename} ({exc}); da khoi phuc lich su CSV, khong thay doi gi."
+                        f"Lỗi: Không xóa được tệp ảnh {filename} ({exc}); đã khôi phục lịch sử CSV, không thay đổi gì."
                     )
                 else:
                     self.status_var.set(
-                        f"Loi: Khong xoa duoc file anh {filename} ({exc}) va khong khoi phuc duoc CSV. "
-                        f"Ban sao CSV: {backup_path}"
+                        f"Lỗi: Không xóa được tệp ảnh {filename} ({exc}) và không khôi phục được CSV. "
+                        f"Bản sao CSV: {backup_path}"
                     )
                 return False
 
@@ -1922,16 +1956,16 @@ class ParkingWebcamApp:
         self.parked_uids = self._recompute_parked_uids_from_csv()
         self._update_slot_label()
         self.status_var.set(
-            f"Da xoa anh {tag} cua the {rec.get('uid', '')}: {filename} (da xoa dong lich su CSV tuong ung)."
+            f"Đã xóa ảnh {tag_vi} của thẻ {rec.get('uid', '')}: {filename} (đã xóa dòng lịch sử CSV tương ứng)."
         )
         return True
 
     def _open_folder(self, folder_path: str):
-        """Mo thu muc anh trong File Explorer (Windows) / trinh quan ly file; tao thu muc neu chua co."""
+        """Mở thư mục ảnh trong File Explorer (Windows) / trình quản lý tệp; tạo thư mục nếu chưa có."""
         try:
             os.makedirs(folder_path, exist_ok=True)
         except OSError as exc:
-            messagebox.showinfo("Thu muc anh", f"Khong tao duoc thu muc:\n{folder_path}\n\n{exc}")
+            messagebox.showinfo("Thư mục ảnh", f"Không tạo được thư mục:\n{folder_path}\n\n{exc}")
             return
         try:
             if os.name == "nt":
@@ -1940,7 +1974,7 @@ class ParkingWebcamApp:
                 import subprocess
                 subprocess.Popen(["xdg-open", folder_path])
         except Exception:
-            messagebox.showinfo("Thu muc anh", f"Anh duoc luu tai:\n{folder_path}")
+            messagebox.showinfo("Thư mục ảnh", f"Ảnh được lưu tại:\n{folder_path}")
 
     def on_close(self):
         if self.closing:

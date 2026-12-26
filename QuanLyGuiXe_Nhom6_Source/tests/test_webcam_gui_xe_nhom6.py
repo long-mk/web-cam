@@ -365,7 +365,7 @@ class WebcamAppTests(unittest.TestCase):
         self.assertEqual(app.exit_records, [])
         self.assertEqual(app.parked_uids, set())
         self.assertEqual(os.listdir(appmod.DIR_ENTRY), [])
-        self.assertIn("Khong luu duoc anh", app.status_var.get())
+        self.assertIn("Không lưu được ảnh", app.status_var.get())
 
     def test_imwrite_exception_does_not_append_or_update(self):
         appmod.ensure_storage()
@@ -378,7 +378,7 @@ class WebcamAppTests(unittest.TestCase):
         self.assertEqual(app.exit_records, [])
         self.assertEqual(app.parked_uids, set())
         self.assertEqual(os.listdir(appmod.DIR_EXIT), [])
-        self.assertIn("Khong luu duoc anh", app.status_var.get())
+        self.assertIn("Không lưu được ảnh", app.status_var.get())
 
     def test_no_frame_returns_false_and_leaves_csv(self):
         appmod.ensure_storage()
@@ -445,9 +445,10 @@ class WebcamAppTests(unittest.TestCase):
     def test_coco_vehicle_mapping_and_threshold_clamp(self):
         self.assertEqual(
             appmod.COCO_VEHICLE_CLASSES,
-            {2: "car", 3: "motorcycle", 5: "bus", 7: "truck"},
+            {1: "bicycle", 2: "car", 3: "motorcycle", 5: "bus", 7: "truck"},
         )
-        for class_id in (0, 1, 4, 6, 8, 80):
+        self.assertEqual(appmod.COCO_VEHICLE_CLASSES[1], "bicycle")
+        for class_id in (0, 4, 6, 8, 15, 80):
             self.assertNotIn(class_id, appmod.COCO_VEHICLE_CLASSES)
         self.assertEqual(appmod.DETECTION_CONF_DEFAULT, 0.20)
         self.assertEqual(appmod.DETECTION_CONF_MIN, 0.10)
@@ -513,19 +514,31 @@ class WebcamAppTests(unittest.TestCase):
         raw[0, idx_truck, 4] = 0.6
         raw[0, idx_truck, 5 + 7] = 0.5
 
+        # Xe dap (class 1) diem 0.7*0.8=0.56 -> duoc giu
+        idx_bicycle = 60 * 80 + 60
+        raw[0, idx_bicycle, 0:2] = [100.0 / 8 - 60, 80.0 / 8 - 60]
+        raw[0, idx_bicycle, 2] = np.log(60.0 / 8)
+        raw[0, idx_bicycle, 3] = np.log(50.0 / 8)
+        raw[0, idx_bicycle, 4] = 0.7
+        raw[0, idx_bicycle, 5 + 1] = 0.8
+
         dets = appmod.decode_yolox_output(raw, 0.20, 0.45, 640, (1280, 960), ratio=0.5)
-        self.assertEqual([d["label"] for d in dets], ["car", "truck"])
-        car, truck = dets
+        self.assertEqual([d["label"] for d in dets], ["car", "bicycle", "truck"])
+        car, bicycle, truck = dets
         self.assertEqual(car["class_id"], 2)
         self.assertAlmostEqual(car["score"], 0.81, places=2)
         self.assertEqual(car["box"], (540, 560, 200, 160))
+        self.assertEqual(bicycle["class_id"], 1)
+        self.assertEqual(bicycle["label"], "bicycle")
+        self.assertAlmostEqual(bicycle["score"], 0.56, places=2)
+        self.assertEqual(bicycle["box"], (140, 110, 120, 100))
         self.assertEqual(truck["class_id"], 7)
         self.assertAlmostEqual(truck["score"], 0.30, places=2)
         self.assertEqual(truck["box"], (936, 736, 128, 128))
 
         # Nguong cao hon -> loai truck (0.30)
         only_car = appmod.decode_yolox_output(raw, 0.50, 0.45, 640, (1280, 960), ratio=0.5)
-        self.assertEqual([d["label"] for d in only_car], ["car"])
+        self.assertEqual([d["label"] for d in only_car], ["car", "bicycle"])
 
         # Frame trong / output loi -> list rong, khong exception
         self.assertEqual(
@@ -557,8 +570,8 @@ class WebcamAppTests(unittest.TestCase):
         rec = app.entry_records[0]
         self.assertEqual(rec["vehicle_type"], "car")
         self.assertEqual(rec["vehicle_confidence"], "0.87")
-        self.assertEqual(appmod.format_vehicle_info(rec), "car (0.87)")
-        self.assertIn("car (0.87)", app.status_var.get())
+        self.assertEqual(appmod.format_vehicle_info(rec), "Ô tô (0.87)")
+        self.assertIn("Ô tô (0.87)", app.status_var.get())
 
         with open(appmod.HISTORY_CSV, "r", newline="", encoding="utf-8-sig") as f:
             rows = list(csv.reader(f))
@@ -662,7 +675,7 @@ class WebcamAppTests(unittest.TestCase):
         self.assertFalse(snap["loaded"])
         self.assertEqual(service.detect_now(FakeFrame()), [])
         status = appmod.summarize_detection_status(snap)
-        self.assertIn("khong tai duoc mo hinh", status)
+        self.assertIn("không tải được mô hình", status)
         app = self.make_app()
         app._update_detection_ui(snap)
         self.assertEqual(app.detect_summary_var.get(), status)
@@ -693,7 +706,7 @@ class WebcamAppTests(unittest.TestCase):
         snap = service.snapshot()
         self.assertIn("inference boom", snap["infer_error"] or "")
         self.assertEqual(snap["detections"], [])
-        self.assertEqual(appmod.summarize_detection_status(snap), "Nhan dien: khong thay xe")
+        self.assertEqual(appmod.summarize_detection_status(snap), "Nhận diện: không thấy xe")
 
         # detect_now cung khong nem exception
         bad = appmod.DetectionService(model_path="unused")
@@ -707,17 +720,17 @@ class WebcamAppTests(unittest.TestCase):
             {"class_id": 2, "label": "car", "score": 0.6, "box": (100, 10, 50, 40)},
             {"class_id": 3, "label": "motorcycle", "score": 0.5, "box": (200, 10, 30, 30)},
         ]
-        self.assertEqual(appmod.summarize_detections(dets), "car x2, motorcycle x1")
-        self.assertEqual(appmod.summarize_detections([]), "khong thay xe")
-        self.assertIn("car x1", appmod.summarize_detection_status(
+        self.assertEqual(appmod.summarize_detections(dets), "Ô tô ×2, Xe máy ×1")
+        self.assertEqual(appmod.summarize_detections([]), "không thấy xe")
+        self.assertIn("Ô tô ×1", appmod.summarize_detection_status(
             {"loaded": True, "enabled": True, "detections": dets[:1]}
         ))
-        self.assertEqual(appmod.summarize_detection_status({"loaded": True, "enabled": False}), "Nhan dien: tat")
-        self.assertEqual(appmod.summarize_detection_status({"loaded": False}), "Nhan dien: dang tai mo hinh...")
-        self.assertEqual(appmod.summarize_detection_status(None), "Nhan dien: khong kha dung")
+        self.assertEqual(appmod.summarize_detection_status({"loaded": True, "enabled": False}), "Nhận diện: tắt")
+        self.assertEqual(appmod.summarize_detection_status({"loaded": False}), "Nhận diện: đang tải mô hình...")
+        self.assertEqual(appmod.summarize_detection_status(None), "Nhận diện: không khả dụng")
         self.assertEqual(
             appmod.format_vehicle_info({"vehicle_type": "bus", "vehicle_confidence": "0.9"}),
-            "bus (0.90)",
+            "Xe buýt (0.90)",
         )
         self.assertEqual(appmod.format_vehicle_info({}), "-")
         frame = FakeFrame()
@@ -772,7 +785,7 @@ class WebcamAppTests(unittest.TestCase):
         app.root = mock.Mock()
         app.com_combo = mock.MagicMock()
         app.com_var = types.SimpleNamespace(get=lambda: "COM3", set=lambda v: None)
-        app.cam_mode_var = types.SimpleNamespace(get=lambda: "Cam 0 (Laptop)")
+        app.cam_mode_var = types.SimpleNamespace(get=lambda: "Camera 0 (tích hợp)")
         app.detection_service = types.SimpleNamespace(snapshot=lambda: {
             "loaded": True, "enabled": True, "load_error": None,
             "detections": [{"class_id": 2, "label": "car", "score": 0.8, "box": (1, 2, 3, 4)}],
@@ -791,19 +804,19 @@ class WebcamAppTests(unittest.TestCase):
         self.assertEqual(app.entry_idx, 3)
         self.assertEqual(app.exit_idx, 1)
         self.assertEqual(app.parked_uids, {"U1", "U3"})
-        self.assertEqual(app.detect_summary_var.get(), "Nhan dien: car x1 (tong 1)")
+        self.assertEqual(app.detect_summary_var.get(), "Nhận diện: Ô tô ×1 (tổng 1)")
         status = app.status_var.get()
-        self.assertTrue(status.startswith("Da lam moi"))
-        self.assertIn("4 anh vao, 2 anh ra", status)
-        self.assertIn("Camera: chua bat", status)
-        self.assertIn("Arduino: chua ket noi", status)
-        self.assertIn("Nhan dien: car x1", status)
+        self.assertTrue(status.startswith("Đã làm mới"))
+        self.assertIn("4 ảnh vào, 2 ảnh ra", status)
+        self.assertIn("Camera: chưa bật", status)
+        self.assertIn("Arduino: chưa kết nối", status)
+        self.assertIn("Nhận diện: Ô tô ×1", status)
         app.com_combo.__setitem__.assert_called()
 
         # Goi lan 2 (camera + serial dang hoat dong) -> khong nhan doi, khong ngat/mo lai
         app.serial_running = True
         app.camera_service = types.SimpleNamespace(snapshot=lambda: {
-            "state": "streaming", "mode": "Cam 0 (Laptop)", "error": "", "frame": None,
+            "state": "streaming", "mode": "Camera 0 (tích hợp)", "error": "", "frame": None,
         })
         app.refresh_all()
         self.assertEqual((len(app.entry_records), len(app.exit_records)), (4, 2))
@@ -811,8 +824,8 @@ class WebcamAppTests(unittest.TestCase):
         self.assertEqual(app.exit_idx, 1)
         self.assertEqual(app.parked_uids, {"U1", "U3"})
         status = app.status_var.get()
-        self.assertIn("Camera: dang hoat dong (Cam 0 (Laptop))", status)
-        self.assertIn("Arduino: da ket noi (COM3)", status)
+        self.assertIn("Camera: đang hoạt động (Camera 0 (tích hợp))", status)
+        self.assertIn("Arduino: đã kết nối (COM3)", status)
         for called in (app.start_camera, app.stop_camera, app._connect_serial, app._disconnect_serial):
             called.assert_not_called()
 
@@ -825,7 +838,7 @@ class WebcamAppTests(unittest.TestCase):
         app._show_entry_record()
         self.assertEqual(app.entry_counter_var.get(), "2 / 4")
         self.assertIn("U2", app.entry_info_var.get())
-        self.assertIn("car (0.80)", app.entry_info_var.get())
+        self.assertIn("Ô tô (0.80)", app.entry_info_var.get())
         app._step_entry(1)
         self.assertEqual(app.entry_idx, 2)
         app.entry_counter_var = FakeStatusVar()
@@ -852,9 +865,9 @@ class WebcamAppTests(unittest.TestCase):
         self.assertEqual(app.exit_idx, -1)
         self.assertEqual(app.parked_uids, set())
         status = app.status_var.get()
-        self.assertTrue(status.startswith("Da lam moi"))
-        self.assertIn("khong doc duoc CSV lich su", status)
-        self.assertIn("Nhan dien: khong kha dung", status)
+        self.assertTrue(status.startswith("Đã làm mới"))
+        self.assertIn("không đọc được CSV lịch sử", status)
+        self.assertIn("Nhận diện: không khả dụng", status)
 
     def test_folder_buttons_restored_and_refresh_button_wired(self):
         source = APP_PATH.read_text(encoding="utf-8")
@@ -876,7 +889,7 @@ class WebcamAppTests(unittest.TestCase):
         refresh_wired = False
         nav_calls = set()
         for text, cmd in buttons:
-            if text == "Mo thu muc":
+            if text == "Mở thư mục":
                 # command phai la lambda goi self._open_folder(DIR_ENTRY | DIR_EXIT)
                 self.assertIsInstance(cmd, ast.Lambda)
                 call = cmd.body
@@ -886,7 +899,7 @@ class WebcamAppTests(unittest.TestCase):
                 self.assertEqual(len(call.args), 1)
                 self.assertIsInstance(call.args[0], ast.Name)
                 folder_targets.append(call.args[0].id)
-            elif text == "Lam moi":
+            elif text == "Làm mới":
                 if isinstance(cmd, ast.Attribute) and cmd.attr == "refresh_all":
                     refresh_wired = True
             elif text in ("<", ">"):
@@ -895,9 +908,9 @@ class WebcamAppTests(unittest.TestCase):
                 self.assertIsInstance(call, ast.Call)
                 if isinstance(call.func, ast.Attribute):
                     nav_calls.add((text, call.func.attr))
-        self.assertEqual(texts.count("Mo thu muc"), 2)
+        self.assertEqual(texts.count("Mở thư mục"), 2)
         self.assertEqual(sorted(folder_targets), ["DIR_ENTRY", "DIR_EXIT"])
-        self.assertIn("Lam moi", texts)
+        self.assertIn("Làm mới", texts)
         self.assertTrue(refresh_wired)
         self.assertEqual(texts.count("<"), 2)
         self.assertEqual(texts.count(">"), 2)
@@ -928,7 +941,7 @@ class WebcamAppTests(unittest.TestCase):
             app._open_folder(folder2)
         self.assertTrue(os.path.isdir(folder2))
         showinfo.assert_called_once()
-        self.assertEqual(showinfo.call_args[0][0], "Thu muc anh")
+        self.assertEqual(showinfo.call_args[0][0], "Thư mục ảnh")
         self.assertIn(folder2, showinfo.call_args[0][1])
 
         # Khong tao duoc thu muc -> bao loi, khong goi opener
@@ -963,11 +976,11 @@ class WebcamAppTests(unittest.TestCase):
         factory = mock.Mock(return_value=cap)
         service = appmod.CameraCaptureService(capture_factory=factory)
         try:
-            self.assertTrue(service.start(0, "Cam 0 (Laptop)"))
+            self.assertTrue(service.start(0, "Camera 0 (tích hợp)"))
             self.assertTrue(self._wait_until(lambda: service.snapshot()["frame_seq"] >= 3))
             snap = service.snapshot()
             self.assertEqual(snap["state"], "streaming")
-            self.assertEqual(snap["mode"], "Cam 0 (Laptop)")
+            self.assertEqual(snap["mode"], "Camera 0 (tích hợp)")
             self.assertIsNotNone(snap["frame"])
             self.assertNotEqual(cap.isopened_threads[0], main_ident)  # mo capture trong worker
             self.assertNotEqual(cap.read_threads[0], main_ident)  # doc frame trong worker
@@ -1002,7 +1015,7 @@ class WebcamAppTests(unittest.TestCase):
         cap = FakeCapture(read_fn=read_fn)
         service = appmod.CameraCaptureService(capture_factory=lambda source: cap)
         try:
-            self.assertTrue(service.start(0, "Cam 0 (Laptop)"))
+            self.assertTrue(service.start(0, "Camera 0 (tích hợp)"))
             self.assertTrue(entered.wait(2.0))
             t0 = time.time()
             service.stop()
@@ -1030,10 +1043,10 @@ class WebcamAppTests(unittest.TestCase):
             capture_factory=lambda source: cap_empty, open_timeout_ms=100, read_timeout_ms=100
         )
         try:
-            self.assertTrue(service.start(0, "Cam 0 (Laptop)"))
+            self.assertTrue(service.start(0, "Camera 0 (tích hợp)"))
             self.assertTrue(self._wait_until(lambda: service.snapshot()["state"] == "error"))
             snap = service.snapshot()
-            self.assertIn("khong tra ve hinh anh", snap["error"])
+            self.assertIn("không trả về hình ảnh", snap["error"])
             self.assertIsNone(snap["frame"])
             self.assertEqual(cap_empty.read_calls, appmod.CAMERA_MAX_READ_FAILURES)
             self.assertEqual(len(set(cap_empty.read_threads)), 1)
@@ -1050,10 +1063,10 @@ class WebcamAppTests(unittest.TestCase):
         cap_err = FakeCapture(read_fn=boom)
         service2 = appmod.CameraCaptureService(capture_factory=lambda source: cap_err)
         try:
-            self.assertTrue(service2.start("http://192.168.1.9:8080/video", "Link DT (Wi-Fi)"))
+            self.assertTrue(service2.start("http://192.168.1.9:8080/video", "Điện thoại (Wi-Fi)"))
             self.assertTrue(self._wait_until(lambda: service2.snapshot()["state"] == "error"))
             snap = service2.snapshot()
-            self.assertIn("Loi doc camera", snap["error"])
+            self.assertIn("Lỗi đọc camera", snap["error"])
             self.assertIn("mat ket noi", snap["error"])
             self.assertEqual(calls["n"], 1)  # loi doc -> dung ngay, khong spin
             self.assertTrue(cap_err.released)
@@ -1064,10 +1077,10 @@ class WebcamAppTests(unittest.TestCase):
         cap_closed = FakeCapture(opened=False)
         service = appmod.CameraCaptureService(capture_factory=lambda source: cap_closed)
         try:
-            self.assertTrue(service.start(1, "Cam 1 (USB / DT)"))
+            self.assertTrue(service.start(1, "Camera 1 (USB / điện thoại)"))
             self.assertTrue(self._wait_until(lambda: service.snapshot()["state"] == "error"))
             snap = service.snapshot()
-            self.assertIn("Khong mo duoc Cam 1 (USB / DT)", snap["error"])
+            self.assertIn("Không mở được Camera 1 (USB / điện thoại)", snap["error"])
             self.assertIsNone(snap["frame"])
             self.assertTrue(cap_closed.released)
         finally:
@@ -1078,10 +1091,10 @@ class WebcamAppTests(unittest.TestCase):
 
         service2 = appmod.CameraCaptureService(capture_factory=bad_factory)
         try:
-            self.assertTrue(service2.start(0, "Cam 0 (Laptop)"))
+            self.assertTrue(service2.start(0, "Camera 0 (tích hợp)"))
             self.assertTrue(self._wait_until(lambda: service2.snapshot()["state"] == "error"))
             snap = service2.snapshot()
-            self.assertIn("Khong mo duoc Cam 0 (Laptop)", snap["error"])
+            self.assertIn("Không mở được Camera 0 (tích hợp)", snap["error"])
             self.assertIn("backend hong", snap["error"])
         finally:
             service2.stop()
@@ -1134,9 +1147,9 @@ class WebcamAppTests(unittest.TestCase):
 
         service = appmod.CameraCaptureService(capture_factory=factory)
         try:
-            self.assertTrue(service.start(0, "Cam 0 (Laptop)"))
+            self.assertTrue(service.start(0, "Camera 0 (tích hợp)"))
             self.assertTrue(entered_a.wait(2.0))
-            self.assertTrue(service.start(1, "Cam 1 (USB / DT)"))  # supersede khi worker cu dang block
+            self.assertTrue(service.start(1, "Camera 1 (USB / điện thoại)"))  # supersede khi worker cu dang block
             self.assertTrue(self._wait_until(
                 lambda: service.snapshot()["generation"] == 2 and service.snapshot()["frame_seq"] >= 2
             ))
@@ -1144,7 +1157,7 @@ class WebcamAppTests(unittest.TestCase):
             self.assertTrue(self._wait_until(lambda: cap_a.released))
             snap = service.snapshot()
             self.assertEqual(snap["state"], "streaming")
-            self.assertEqual(snap["mode"], "Cam 1 (USB / DT)")
+            self.assertEqual(snap["mode"], "Camera 1 (USB / điện thoại)")
             self.assertEqual(int(snap["frame"][0, 0, 0]), 200)  # khong bi frame cu ghi de
             self.assertEqual(snap["generation"], 2)
         finally:
@@ -1174,14 +1187,14 @@ class WebcamAppTests(unittest.TestCase):
 
         service = appmod.CameraCaptureService(capture_factory=factory)
         try:
-            self.assertTrue(service.start(0, "Cam 0 (Laptop)"))
+            self.assertTrue(service.start(0, "Camera 0 (tích hợp)"))
             self.assertTrue(entered[0].wait(2.0))
-            self.assertTrue(service.start(1, "Cam 1 (USB / DT)"))  # 1 worker cu dang block -> van cho phep
+            self.assertTrue(service.start(1, "Camera 1 (USB / điện thoại)"))  # 1 worker cu dang block -> van cho phep
             self.assertTrue(entered[1].wait(2.0))
-            self.assertFalse(service.start(2, "Cam 2 (USB / DT)"))  # da 2 worker -> tu choi
+            self.assertFalse(service.start(2, "Camera 2 (USB / điện thoại)"))  # da 2 worker -> tu choi
             snap = service.snapshot()
             self.assertEqual(snap["state"], "stopping")
-            self.assertIn("chua dong xong", snap["error"])
+            self.assertIn("chưa đóng xong", snap["error"])
             self.assertEqual(len(made), 2)
         finally:
             for g in gates:
@@ -1210,7 +1223,7 @@ class WebcamAppTests(unittest.TestCase):
         app.tk_live_img = None
         main_ident = threading.current_thread().ident
         try:
-            self.assertTrue(service.start(0, "Cam 0 (Laptop)"))
+            self.assertTrue(service.start(0, "Camera 0 (tích hợp)"))
             self.assertTrue(entered.wait(2.0))  # worker dang block trong capture.read
             t0 = time.time()
             app._update_live_frame()
@@ -1224,7 +1237,7 @@ class WebcamAppTests(unittest.TestCase):
             app.stop_camera()
             self.assertLess(time.time() - t0, 0.2)
             self.assertIsNone(app.current_frame)
-            self.assertEqual(app.status_var.get(), "Da tat camera.")
+            self.assertEqual(app.status_var.get(), "Đã tắt camera.")
             app.root.after.reset_mock()
             app._update_live_frame()
             self.assertLess(cap.read_calls, 2)
@@ -1240,7 +1253,7 @@ class WebcamAppTests(unittest.TestCase):
         np = appmod.np
         frame = np.full((16, 20, 3), 123, dtype=np.uint8)
         snap = {
-            "state": "streaming", "frame": frame.copy(), "mode": "Cam 0 (Laptop)", "error": "",
+            "state": "streaming", "frame": frame.copy(), "mode": "Camera 0 (tích hợp)", "error": "",
             "frame_seq": 1, "generation": 1, "active": True,
         }
         app = self.make_app()
@@ -1255,14 +1268,14 @@ class WebcamAppTests(unittest.TestCase):
         render.assert_called_once()
         self.assertIsNotNone(app.current_frame)
         self.assertEqual(int(app.current_frame[0, 0, 0]), 123)
-        self.assertIn("Dang hoat dong voi Cam 0 (Laptop)", app.status_var.get())
-        self.assertTrue(any(c.kwargs.get("text") == "Tat cam" for c in app.btn_camera.configure.call_args_list))
+        self.assertIn("Đang hoạt động với Camera 0 (tích hợp)", app.status_var.get())
+        self.assertTrue(any(c.kwargs.get("text") == "Tắt camera" for c in app.btn_camera.configure.call_args_list))
         app.root.after.assert_called_with(30, app._update_live_frame)
 
         # Loi camera chi bao 1 lan (khong lap configure/status moi tick)
         snap2 = {
-            "state": "error", "frame": None, "mode": "Link DT (Wi-Fi)",
-            "error": "Khong mo duoc Link DT (Wi-Fi). Kiem tra lai day cam.", "frame_seq": 1,
+            "state": "error", "frame": None, "mode": "Điện thoại (Wi-Fi)",
+            "error": "Không mở được Điện thoại (Wi-Fi). Kiểm tra lại dây cáp.", "frame_seq": 1,
             "generation": 1, "active": False,
         }
         app.camera_service = types.SimpleNamespace(snapshot=lambda: snap2)
@@ -1272,9 +1285,9 @@ class WebcamAppTests(unittest.TestCase):
         app._update_live_frame()
         first_status = app.status_var.get()
         calls_after_first = app.live_canvas.configure.call_count
-        self.assertIn("Khong mo duoc Link DT (Wi-Fi)", first_status)
+        self.assertIn("Không mở được Điện thoại (Wi-Fi)", first_status)
         self.assertIsNone(app.current_frame)
-        self.assertTrue(any(c.kwargs.get("text") == "Bat cam" for c in app.btn_camera.configure.call_args_list))
+        self.assertTrue(any(c.kwargs.get("text") == "Bật camera" for c in app.btn_camera.configure.call_args_list))
         app._update_live_frame()
         self.assertEqual(app.live_canvas.configure.call_count, calls_after_first)
         self.assertEqual(app.status_var.get(), first_status)
@@ -1285,25 +1298,25 @@ class WebcamAppTests(unittest.TestCase):
         app.btn_camera = mock.Mock()
         app.current_frame = FakeFrame()
         app.tk_live_img = "old"
-        app.cam_mode_var = types.SimpleNamespace(get=lambda: "Link DT (Wi-Fi)")
+        app.cam_mode_var = types.SimpleNamespace(get=lambda: "Điện thoại (Wi-Fi)")
         app.wifi_url_var = types.SimpleNamespace(get=lambda: "http://192.168.1.x:8080/video")
         app.camera_service = mock.Mock()
         app.camera_service.start.return_value = True
         self.assertFalse(app.start_camera())
         app.camera_service.start.assert_not_called()
-        self.assertIn("Hay nhap dung dia chi", app.status_var.get())
+        self.assertIn("Hãy nhập đúng địa chỉ", app.status_var.get())
         self.assertIsNone(app.current_frame)
         app.wifi_url_var = types.SimpleNamespace(get=lambda: "http://192.168.1.50:8080/video")
         self.assertTrue(app.start_camera())
-        app.camera_service.start.assert_called_once_with("http://192.168.1.50:8080/video", "Link DT (Wi-Fi)")
-        self.assertTrue(any(c.kwargs.get("text") == "Tat cam" for c in app.btn_camera.configure.call_args_list))
-        self.assertIn("Dang mo camera: Link DT (Wi-Fi)...", app.status_var.get())
-        # start bi tu choi (da 2 worker cu chua dong xong) -> button ve Bat cam, status thong bao
+        app.camera_service.start.assert_called_once_with("http://192.168.1.50:8080/video", "Điện thoại (Wi-Fi)")
+        self.assertTrue(any(c.kwargs.get("text") == "Tắt camera" for c in app.btn_camera.configure.call_args_list))
+        self.assertIn("Đang mở camera: Điện thoại (Wi-Fi)...", app.status_var.get())
+        # start bi tu choi (da 2 worker cu chưa đóng xong) -> button ve Bat cam, status thong bao
         app.btn_camera.reset_mock()
         app.camera_service.start.return_value = False
         self.assertFalse(app.start_camera())
-        self.assertTrue(any(c.kwargs.get("text") == "Bat cam" for c in app.btn_camera.configure.call_args_list))
-        self.assertIn("chua dong xong", app.status_var.get())
+        self.assertTrue(any(c.kwargs.get("text") == "Bật camera" for c in app.btn_camera.configure.call_args_list))
+        self.assertIn("chưa đóng xong", app.status_var.get())
         # _toggle_camera: streaming -> stop, stopped -> start
         app.start_camera = mock.Mock()
         app.stop_camera = mock.Mock()
@@ -1371,10 +1384,248 @@ class WebcamAppTests(unittest.TestCase):
                     if (kw.arg == "command" and isinstance(kw.value, ast.Attribute)
                             and kw.value.attr == "_toggle_camera"):
                         toggle_wired = True
-        self.assertIn("Bat cam", texts)
+        self.assertIn("Bật camera", texts)
         self.assertTrue(toggle_wired)
-        self.assertIn('"Bat cam"', source)
-        self.assertIn('"Tat cam"', source)
+        self.assertIn('"Bật camera"', source)
+        self.assertIn('"Tắt camera"', source)
+
+    # ---------- Nhan tieng Viet cho lop phuong tien / loai the ----------
+    def test_vehicle_presentation_mapping_and_overlay_text_vi(self):
+        self.assertEqual(
+            appmod.VEHICLE_CLASS_VI,
+            {"bicycle": "Xe đạp", "car": "Ô tô", "motorcycle": "Xe máy", "bus": "Xe buýt", "truck": "Xe tải"},
+        )
+        # Lop noi bo / CSV van giu nhan tieng Anh
+        self.assertEqual(
+            appmod.COCO_VEHICLE_CLASSES,
+            {1: "bicycle", 2: "car", 3: "motorcycle", 5: "bus", 7: "truck"},
+        )
+        for en, vi in appmod.VEHICLE_CLASS_VI.items():
+            self.assertEqual(appmod.vehicle_label_vi(en), vi)
+            self.assertEqual(appmod.vehicle_label_vi(vi), vi)  # da la tieng Viet -> giu nguyen
+        self.assertEqual(appmod.vehicle_label_vi("unknown"), "unknown")
+        self.assertEqual(appmod.vehicle_label_vi("bicycle"), "Xe đạp")
+        self.assertEqual(
+            appmod.format_vehicle_info({"vehicle_type": "car", "vehicle_confidence": "0.873"}),
+            "Ô tô (0.87)",
+        )
+        self.assertEqual(appmod.format_vehicle_info({"vehicle_type": "truck"}), "Xe tải")
+        self.assertEqual(
+            appmod.format_vehicle_info({"vehicle_type": "bicycle", "vehicle_confidence": "0.62"}),
+            "Xe đạp (0.62)",
+        )
+        self.assertEqual(appmod.format_vehicle_info({"vehicle_type": ""}), "-")
+
+        written = []
+        with mock.patch.object(
+            appmod.cv2, "putText", side_effect=lambda frame, text, org, *a, **k: written.append(text)
+        ), mock.patch.object(appmod.cv2, "rectangle"):
+            frame = FakeFrame()
+            appmod.draw_detections(frame, [
+                {"class_id": 1, "label": "bicycle", "score": 0.62, "box": (80, 2, 25, 20)},
+                {"class_id": 2, "label": "car", "score": 0.873, "box": (1, 2, 30, 20)},
+                {"class_id": 3, "label": "motorcycle", "score": 0.41, "box": (40, 2, 20, 20)},
+            ])
+        self.assertIn("Xe đạp 0.62", written)
+        self.assertIn("Ô tô 0.87", written)
+        self.assertIn("Xe máy 0.41", written)
+        self.assertFalse(any("car" in t or "motorcycle" in t or "bicycle" in t for t in written))
+
+        self.assertEqual(
+            appmod.summarize_detections([{"label": "car"}, {"label": "car"}, {"label": "motorcycle"}]),
+            "Ô tô ×2, Xe máy ×1",
+        )
+        self.assertEqual(
+            appmod.summarize_detections(
+                [{"label": "bicycle"}, {"label": "car"}, {"label": "bicycle"}, {"label": "truck"}]
+            ),
+            "Ô tô ×1, Xe tải ×1, Xe đạp ×2",
+        )
+        self.assertEqual(appmod.summarize_detections([]), "không thấy xe")
+        self.assertEqual(
+            appmod.summarize_detection_status({
+                "loaded": True, "enabled": True,
+                "detections": [{"label": "bus"}, {"label": "truck"}, {"label": "car"}],
+            }),
+            "Nhận diện: Ô tô ×1, Xe buýt ×1, Xe tải ×1 (tổng 3)",
+        )
+        self.assertEqual(
+            appmod.summarize_detection_status({
+                "loaded": True, "enabled": True,
+                "detections": [{"label": "bicycle"}, {"label": "car"}],
+            }),
+            "Nhận diện: Ô tô ×1, Xe đạp ×1 (tổng 2)",
+        )
+
+    def test_bicycle_class_id1_color_csv_and_history_vi(self):
+        # ID 1 -> 'bicycle', hien thi 'Xe dap', mau rieng biet, CSV van luu 'bicycle'
+        self.assertEqual(appmod.COCO_VEHICLE_CLASSES[1], "bicycle")
+        self.assertEqual(appmod.VEHICLE_CLASS_VI["bicycle"], "Xe đạp")
+        self.assertEqual(appmod.DETECTION_COLORS["bicycle"], (0, 220, 220))
+        self.assertEqual(len(appmod.DETECTION_COLORS), 5)
+        self.assertEqual(
+            set(appmod.DETECTION_COLORS), set(appmod.COCO_VEHICLE_CLASSES.values())
+        )
+        self.assertEqual(len(set(appmod.DETECTION_COLORS.values())), 5)  # 5 mau khac nhau
+
+        appmod.ensure_storage()
+        app = self.make_app()
+        app._update_slot_label = mock.Mock()
+        app.entry_counter_var = FakeStatusVar()
+        app.entry_info_var = FakeStatusVar()
+        app.exit_counter_var = FakeStatusVar()
+        app.exit_info_var = FakeStatusVar()
+        app.entry_img_label = mock.Mock()
+        app.exit_img_label = mock.Mock()
+        app.tk_entry_img = None
+        app.tk_exit_img = None
+        del app._show_entry_record
+        del app._show_exit_record
+        app.detection_service = types.SimpleNamespace(enabled=True, detect_now=lambda frame: [
+            {"class_id": 1, "label": "bicycle", "score": 0.624, "box": (5, 5, 40, 30)}
+        ])
+        appmod.cv2.imwrite = write_fake_image
+        with mock.patch.object(appmod, "datetime", FakeDatetime):
+            self.assertTrue(app._capture_and_save(True, "A7FF5277", "02/01/2026 03:04:05"))
+
+        with open(appmod.HISTORY_CSV, "r", newline="", encoding="utf-8-sig") as f:
+            rows = list(csv.reader(f))
+        self.assertEqual(rows[0], appmod.CSV_HEADER)
+        self.assertEqual(rows[1][5], "bicycle")
+        self.assertEqual(rows[1][6], "0.62")
+        self.assertEqual(app.entry_records[0]["vehicle_type"], "bicycle")
+        self.assertIn("Phương tiện: Xe đạp (0.62)", app.entry_info_var.get())
+        self.assertNotIn("bicycle (", app.entry_info_var.get())
+        self.assertIn("Xe: Xe đạp (0.62)", app.status_var.get())
+
+        # Doc lai lich su tu CSV (gia tri noi bo 'bicycle') van hien thi tieng Viet
+        app2 = self.make_app()
+        app2.root = mock.Mock()
+        app2.entry_counter_var = FakeStatusVar()
+        app2.entry_info_var = FakeStatusVar()
+        app2.exit_counter_var = FakeStatusVar()
+        app2.exit_info_var = FakeStatusVar()
+        app2.entry_img_label = mock.Mock()
+        app2.exit_img_label = mock.Mock()
+        app2.tk_entry_img = None
+        app2.tk_exit_img = None
+        del app2._show_entry_record
+        del app2._show_exit_record
+        app2._load_history()
+        app2._show_entry_record()
+        self.assertEqual(app2.entry_records[0]["vehicle_type"], "bicycle")
+        self.assertIn("Phương tiện: Xe đạp (0.62)", app2.entry_info_var.get())
+
+    def test_card_type_presentation_vi_and_csv_kept_english(self):
+        self.assertEqual(appmod.card_type_label_vi("LUOT"), "LƯỢT")
+        self.assertEqual(appmod.card_type_label_vi("NGAY"), "NGÀY")
+        self.assertEqual(appmod.card_type_label_vi("THANG"), "THÁNG")
+        self.assertEqual(appmod.card_type_label_vi("CHUA GAN"), "CHƯA GÁN")
+        self.assertEqual(appmod.card_type_label_vi("LƯỢT"), "LƯỢT")  # da co dau -> giu nguyen
+        self.assertEqual(appmod.card_type_label_vi("KHAC"), "KHAC")
+        # Gia tri noi bo / CSV / giao thuc khong doi
+        self.assertEqual(appmod.get_card_type("a7ff5277"), "LUOT")
+        self.assertEqual(appmod.get_card_type("UNKNOWN"), "CHUA GAN")
+        self.assertEqual(
+            appmod.CSV_HEADER,
+            ["event", "uid", "card_type", "timestamp_str", "image_path", "vehicle_type", "vehicle_confidence"],
+        )
+
+        appmod.ensure_storage()
+        app = self.make_app()
+        app._update_slot_label = mock.Mock()
+        app.entry_counter_var = FakeStatusVar()
+        app.entry_info_var = FakeStatusVar()
+        app.exit_counter_var = FakeStatusVar()
+        app.exit_info_var = FakeStatusVar()
+        app.entry_img_label = mock.Mock()
+        app.exit_img_label = mock.Mock()
+        app.tk_entry_img = None
+        app.tk_exit_img = None
+        del app._show_entry_record
+        del app._show_exit_record
+        app.detection_service = types.SimpleNamespace(enabled=True, detect_now=lambda frame: [
+            {"class_id": 2, "label": "car", "score": 0.873, "box": (1, 2, 30, 20)}
+        ])
+        appmod.cv2.imwrite = write_fake_image
+        with mock.patch.object(appmod, "datetime", FakeDatetime):
+            self.assertTrue(app._capture_and_save(True, "A7FF5277", "02/01/2026 03:04:05"))
+
+        # CSV van luu gia tri tieng Anh noi bo
+        with open(appmod.HISTORY_CSV, "r", newline="", encoding="utf-8-sig") as f:
+            rows = list(csv.reader(f))
+        self.assertEqual(rows[1][0], "ENTRY")
+        self.assertEqual(rows[1][1], "A7FF5277")
+        self.assertEqual(rows[1][2], "LUOT")
+        self.assertEqual(rows[1][5], "car")
+        self.assertEqual(rows[1][6], "0.87")
+        # UI / status hien thi tieng Viet co dau
+        self.assertEqual(app.entry_records[0]["card_type"], "LUOT")
+        self.assertEqual(app.entry_records[0]["vehicle_type"], "car")
+        self.assertIn("Loại thẻ: LƯỢT", app.entry_info_var.get())
+        self.assertIn("Phương tiện: Ô tô (0.87)", app.entry_info_var.get())
+        self.assertNotIn("LUOT", app.entry_info_var.get())
+        self.assertNotIn("car (", app.entry_info_var.get())
+        self.assertIn("Thẻ A7FF5277 (LƯỢT)", app.status_var.get())
+        self.assertIn("Xe: Ô tô (0.87)", app.status_var.get())
+
+        # _load_history tu CSV cu (LUOT / car) van resolve va hien thi tieng Viet
+        app2 = self.make_app()
+        app2.root = mock.Mock()
+        app2.entry_counter_var = FakeStatusVar()
+        app2.entry_info_var = FakeStatusVar()
+        app2.exit_counter_var = FakeStatusVar()
+        app2.exit_info_var = FakeStatusVar()
+        app2.entry_img_label = mock.Mock()
+        app2.exit_img_label = mock.Mock()
+        app2.tk_entry_img = None
+        app2.tk_exit_img = None
+        del app2._show_entry_record
+        del app2._show_exit_record
+        app2._load_history()
+        app2._show_entry_record()
+        self.assertEqual(app2.entry_records[0]["card_type"], "LUOT")
+        self.assertIn("Loại thẻ: LƯỢT", app2.entry_info_var.get())
+        self.assertIn("Phương tiện: Ô tô (0.87)", app2.entry_info_var.get())
+
+    def test_ui_labels_are_accented_vietnamese(self):
+        source = APP_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        doc_nodes = set()
+        for n in ast.walk(tree):
+            if isinstance(n, (ast.Module, ast.ClassDef, ast.FunctionDef)):
+                if (n.body and isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Constant)
+                        and isinstance(n.body[0].value.value, str)):
+                    doc_nodes.add(id(n.body[0].value))
+        literals = {
+            n.value for n in ast.walk(tree)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in doc_nodes
+        }
+        expected = {
+            "Kết nối mạch", "Ngắt kết nối", "Bật camera", "Tắt camera", "Thử RA", "Thử VÀO", "Làm mới",
+            "CAMERA TRỰC TIẾP", "Nhận diện phương tiện", "Ngưỡng tin cậy:", "Đang mở camera...",
+            "ẢNH XE ĐI VÀO", "ẢNH XE ĐI RA", "Bấm < > để xem lại", "Mở thư mục", "Xóa ảnh",
+            "Chưa có ảnh xe vào", "Chưa có ảnh xe ra", "Camera 0 (tích hợp)",
+            "Camera 1 (USB / điện thoại)", "Camera 2 (USB / điện thoại)", "Điện thoại (Wi-Fi)",
+            "Sẵn sàng. Chưa kết nối Arduino (có thể bấm Thử VÀO / Thử RA).",
+        }
+        for text in expected:
+            self.assertIn(text, literals, text)
+        stale = {
+            "Ket noi mach", "Ngat ket noi", "Bat cam", "Tat cam", "Test RA", "Test VAO", "Lam moi",
+            "CAMERA TRUC TIEP", "Nhan dien phuong tien", "Nguong tin cay:", "Dang mo camera...",
+            "ANH XE DI VAO", "ANH XE DI RA", "Bam < > de xem lai", "Mo thu muc", "Xoa anh",
+            "Chua co anh xe vao", "Chua co anh xe ra", "Cam 0 (Laptop)", "Cam 1 (USB / DT)",
+            "Cam 2 (USB / DT)", "Link DT (Wi-Fi)", "Lam moi",
+        }
+        for text in stale:
+            self.assertNotIn(text, literals, text)
+        self.assertIn("Ứng dụng Webcam Quản lý Gửi xe - Nhóm 6 (v", source)
+        self.assertNotIn("Ung dung Webcam Quan ly Gui xe", source)
+        # Nhan vat ly/thong bao khong con cac cum khong dau
+        for old_phrase in ("Khong mo duoc", "Da tat camera.", "Hay nhap dung", "Khong luu duoc anh",
+                           "Khong doc duoc lich su", "Thu muc anh", "Da lam moi"):
+            self.assertNotIn(old_phrase, source)
 
     # ---------- Xoa anh dang chon ----------
     def test_delete_entry_cancel_keeps_file_csv_and_state(self):
@@ -1388,15 +1639,15 @@ class WebcamAppTests(unittest.TestCase):
             self.assertFalse(app._delete_entry_image())
         ask.assert_called_once()
         title, msg = ask.call_args[0][0], ask.call_args[0][1]
-        self.assertEqual(title, "Xoa anh")
-        for part in ("ENTRY", "U1", "LUOT", "02/01/2026 03:04:00", "car (0.80)", "a.jpg"):
+        self.assertEqual(title, "Xóa ảnh")
+        for part in ("ENTRY", "U1", "LƯỢT", "02/01/2026 03:04:00", "Ô tô (0.80)", "a.jpg"):
             self.assertIn(part, msg)
         self.assertTrue(os.path.exists(img))
         self.assertEqual(Path(appmod.HISTORY_CSV).read_bytes(), before_csv)
         self.assertEqual(len(app.entry_records), 1)
         self.assertEqual(app.entry_idx, 0)
         self.assertEqual(app.parked_uids, {"U1"})
-        self.assertEqual(app.status_var.get(), "Da huy xoa anh.")
+        self.assertEqual(app.status_var.get(), "Đã hủy xóa ảnh.")
         self.assertEqual([n for n in os.listdir(self.tmp.name) if ".bak_" in n or n.endswith(".tmp")], [])
 
     def test_delete_selected_entry_removes_only_that_image_and_csv_row(self):
@@ -1419,7 +1670,7 @@ class WebcamAppTests(unittest.TestCase):
         app.entry_idx = 1  # chon U2 (duong dan co dau phay -> nam trong field CSV duoc quote)
         with mock.patch.object(appmod.messagebox, "askyesno", return_value=True) as ask:
             self.assertTrue(app._delete_entry_image())
-        self.assertEqual(ask.call_args[0][0], "Xoa anh")
+        self.assertEqual(ask.call_args[0][0], "Xóa ảnh")
         self.assertFalse(os.path.exists(img_b))
         self.assertTrue(os.path.exists(img_a))
         self.assertTrue(os.path.exists(img_c))
@@ -1448,7 +1699,7 @@ class WebcamAppTests(unittest.TestCase):
         app._update_slot_label.assert_called_once()
         self.assertEqual(app.entry_counter_var.get(), "1 / 1")
         self.assertIn("U1", app.entry_info_var.get())
-        self.assertIn("Da xoa anh VAO", app.status_var.get())
+        self.assertIn("Đã xóa ảnh VÀO", app.status_var.get())
         self.assertIn("U2", app.status_var.get())
         self.assertEqual([n for n in os.listdir(self.tmp.name) if n.endswith(".tmp")], [])
 
@@ -1483,7 +1734,7 @@ class WebcamAppTests(unittest.TestCase):
         self.assertEqual(len(out_rows), 2)
         self.assertEqual(out_rows[1][0], "ENTRY")
         self.assertEqual(out_rows[1][4], img_e)
-        self.assertIn("Da xoa anh RA", app.status_var.get())
+        self.assertIn("Đã xóa ảnh RA", app.status_var.get())
 
     def test_delete_csv_failure_preserves_image_and_ui(self):
         img = os.path.join(self.tmp.name, "only.jpg")
@@ -1501,7 +1752,7 @@ class WebcamAppTests(unittest.TestCase):
         self.assertEqual(Path(appmod.HISTORY_CSV).read_bytes(), orig_raw)
         self.assertEqual(len(app.entry_records), 1)
         self.assertEqual(app.entry_idx, 0)
-        self.assertIn("Khong cap nhat duoc lich su CSV", app.status_var.get())
+        self.assertIn("Không cập nhật được lịch sử CSV", app.status_var.get())
 
         # Loi ghi file tam / os.replace (dia day...)
         with mock.patch.object(appmod.messagebox, "askyesno", return_value=True), \
@@ -1512,7 +1763,7 @@ class WebcamAppTests(unittest.TestCase):
         self.assertEqual(len(app.entry_records), 1)
         self.assertEqual(app.entry_idx, 0)
         self.assertEqual(app.parked_uids, {"U1"})
-        self.assertIn("Khong cap nhat duoc lich su CSV", app.status_var.get())
+        self.assertIn("Không cập nhật được lịch sử CSV", app.status_var.get())
         self.assertEqual([n for n in os.listdir(self.tmp.name) if n.endswith(".tmp")], [])
 
     def test_delete_image_failure_rolls_back_csv_keeps_state(self):
@@ -1538,8 +1789,8 @@ class WebcamAppTests(unittest.TestCase):
         self.assertEqual(app.entry_idx, 0)
         self.assertEqual(app.parked_uids, {"U1"})
         status = app.status_var.get()
-        self.assertIn("Khong xoa duoc file anh", status)
-        self.assertIn("khoi phuc lich su CSV", status)
+        self.assertIn("Không xóa được tệp ảnh", status)
+        self.assertIn("khôi phục lịch sử CSV", status)
         self.assertEqual([n for n in os.listdir(self.tmp.name) if n.endswith(".tmp")], [])
         backups = [n for n in os.listdir(self.tmp.name) if n.startswith("lich_su_gui_xe.csv.bak_")]
         self.assertEqual(len(backups), 1)
@@ -1556,13 +1807,13 @@ class WebcamAppTests(unittest.TestCase):
 
         with mock.patch.object(appmod.messagebox, "askyesno", return_value=False) as ask:
             self.assertFalse(app._delete_exit_image())
-        self.assertIn("khong con ton tai", ask.call_args[0][1])
+        self.assertIn("không còn tồn tại", ask.call_args[0][1])
         self.assertEqual(Path(appmod.HISTORY_CSV).read_bytes(), orig_raw)
         self.assertEqual(len(app.exit_records), 1)
 
         with mock.patch.object(appmod.messagebox, "askyesno", return_value=True) as ask:
             self.assertTrue(app._delete_exit_image())
-        self.assertIn("khong con ton tai", ask.call_args[0][1])
+        self.assertIn("không còn tồn tại", ask.call_args[0][1])
         self.assertEqual(app.exit_records, [])
         self.assertEqual(app.exit_idx, -1)
         self.assertEqual(app.exit_counter_var.get(), "0 / 0")
@@ -1570,7 +1821,7 @@ class WebcamAppTests(unittest.TestCase):
         with open(appmod.HISTORY_CSV, "r", newline="", encoding="utf-8-sig") as f:
             out_rows = list(csv.reader(f))
         self.assertEqual(len(out_rows), 1)  # chi con header
-        self.assertIn("Da xoa anh RA", app.status_var.get())
+        self.assertIn("Đã xóa ảnh RA", app.status_var.get())
 
     def test_delete_without_selection_is_noop(self):
         appmod.ensure_storage()
@@ -1579,7 +1830,7 @@ class WebcamAppTests(unittest.TestCase):
             self.assertFalse(app._delete_entry_image())
             self.assertFalse(app._delete_exit_image())
         ask.assert_not_called()
-        self.assertIn("Khong co anh nao", app.status_var.get())
+        self.assertIn("Không có ảnh nào", app.status_var.get())
 
     def test_delete_buttons_wired_to_correct_handlers(self):
         source = APP_PATH.read_text(encoding="utf-8")
@@ -1594,7 +1845,7 @@ class WebcamAppTests(unittest.TestCase):
                         text = kw.value.value.strip()
                     elif kw.arg == "command":
                         cmd = kw.value
-                if text == "Xoa anh":
+                if text == "Xóa ảnh":
                     delete_cmds.append(cmd.attr if isinstance(cmd, ast.Attribute) else None)
         self.assertEqual(sorted(delete_cmds), ["_delete_entry_image", "_delete_exit_image"])
         func_names = [n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
