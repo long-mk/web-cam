@@ -1132,7 +1132,7 @@ class WebcamAppTests(unittest.TestCase):
         for name in ("_delete_entry_image", "_delete_exit_image", "_delete_selected_image",
                      "_restore_csv_bytes", "_recompute_parked_uids_from_csv"):
             self.assertIn(name, func_names)
-        self.assertIn('APP_VERSION = "1.0.2"', source)
+        self.assertIn('APP_VERSION = "1.0.0"', source)
 
     # ---------- Icon / duong dan du lieu / installer ----------
     def test_data_dir_source_and_frozen_uses_localappdata(self):
@@ -1202,7 +1202,8 @@ class WebcamAppTests(unittest.TestCase):
         self.assertIn(r"DefaultDirName={localappdata}\Programs\{#MyAppDirName}", text)
         self.assertNotIn("{pf}", text)
         self.assertNotIn("{commonpf}", text)
-        self.assertIn('#define MyAppVersion "1.0.2"', text)
+        self.assertIn('#define MyAppVersion "1.0.0"', text)
+        self.assertIn("VersionInfoVersion=1.0.0.0", text)
         self.assertIn('SetupIconFile=..\\icon\\QuanLyGuiXeWebcam.ico', text)
         self.assertIn('Name: "desktopicon"', text)
         self.assertIn("Tasks: desktopicon", text)
@@ -1213,10 +1214,16 @@ class WebcamAppTests(unittest.TestCase):
 
         bat = (APP_PATH.parent / "build_windows.bat").read_text(encoding="utf-8")
         self.assertIn("--icon \"%~dp0icon\\QuanLyGuiXeWebcam.ico\"", bat)
+        self.assertIn("--version-file \"%~dp0installer\\version_info.txt\"", bat)
         self.assertIn("--add-data \"%~dp0icon;icon\"", bat)
         self.assertIn("--add-data \"%~dp0models;models\"", bat)
         self.assertIn("ISCC", bat)
         self.assertIn("installer\\QuanLyGuiXeWebcam.iss", bat)
+        vinfo = (APP_PATH.parent / "installer" / "version_info.txt").read_text(encoding="utf-8")
+        self.assertIn("filevers=(1, 0, 0, 0)", vinfo)
+        self.assertIn("prodvers=(1, 0, 0, 0)", vinfo)
+        self.assertIn("'FileVersion', '1.0.0.0'", vinfo)
+        self.assertIn("'ProductVersion', '1.0.0'", vinfo)
 
 
 if __name__ == "__main__":

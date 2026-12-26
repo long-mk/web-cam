@@ -82,7 +82,7 @@ def resolve_icon_path(ext: str = ".ico") -> str:
 
 BAUD_RATE = 9600
 MAX_PARKING_SLOTS = 20
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.0"
 CSV_HEADER = ["event", "uid", "card_type", "timestamp_str", "image_path", "vehicle_type", "vehicle_confidence"]
 # Header 5 cot cua ban cu (truoc khi them nhan dien phuong tien) - duoc migrate an toan
 LEGACY_CSV_HEADERS = [

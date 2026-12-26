@@ -22,6 +22,7 @@ echo [2/3] Dang build QuanLyGuiXe_Webcam.exe (kem icon + model nhan dien)...
 %PY% -m PyInstaller --noconfirm --clean --onefile --windowed ^
     --name QuanLyGuiXe_Webcam ^
     --icon "%~dp0icon\QuanLyGuiXeWebcam.ico" ^
+    --version-file "%~dp0installer\version_info.txt" ^
     --add-data "%~dp0models;models" ^
     --add-data "%~dp0icon;icon" ^
     --distpath "%~dp0." ^

@@ -112,7 +112,7 @@ Muốn build lại từ mã nguồn trên Windows: nhấp đúp hoặc chạy `b
 
 ## 7. Bộ cài đặt Windows (Setup) và gỡ cài đặt
 
-File `QuanLyGuiXeWebcam_Setup.exe` (Inno Setup, phiên bản ứng dụng `1.0.2`) cài đặt theo **từng người dùng**, không cần quyền admin:
+File `QuanLyGuiXeWebcam_Setup.exe` (Inno Setup, phiên bản `1.0.0`) cài đặt theo **từng người dùng**, không cần quyền admin:
 
 - Cài vào `%LOCALAPPDATA%\Programs\QuanLyGuiXeWebcam` (mặc định; có thể đổi trong bộ cài), **không dùng Program Files**.
 - Tạo shortcut trong **Start Menu**; shortcut **Desktop** là tùy chọn (task `desktopicon`, mặc định không tick).
