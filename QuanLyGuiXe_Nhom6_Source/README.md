@@ -52,7 +52,13 @@ Có thể chạy thử khi chưa cắm Arduino: chọn camera rồi bấm **Test
 
 ### Xem lại ảnh lịch sử trong ứng dụng
 
-- Hai khung **ANH XE DI VAO** và **ANH XE DI RA** là nơi xem lại lịch sử ảnh ngay trong app: dùng nút `<` `>` để chuyển ảnh trước/sau, số thứ tự hiển thị dạng `2 / 5`; thông tin thẻ, loại thẻ, loại phương tiện và giờ chụp nằm ngay dưới ảnh. Không cần mở thư mục bằng File Explorer.
+- Hai khung **ANH XE DI VAO** và **ANH XE DI RA** là nơi xem lại lịch sử ảnh ngay trong app: dùng nút `<` `>` để chuyển ảnh trước/sau, số thứ tự hiển thị dạng `2 / 5`; thông tin thẻ, loại thẻ, loại phương tiện và giờ chụp nằm ngay dưới ảnh. Nút **Mo thu muc** ở góc phải tiêu đề mỗi khung mở nhanh toàn bộ thư mục ảnh (`anh_vao/` hoặc `anh_ra/`) bằng File Explorer (trên Windows; hệ điều hành khác dùng `xdg-open`); thư mục được tạo trước nếu chưa có, và nếu không mở được thì ứng dụng hiển thị hộp thoại kèm đường dẫn ảnh.
+- Nút **Xoa anh** (màu đỏ, cạnh `<` `>`) xóa **đúng ảnh đang chọn** và **đúng dòng CSV tương ứng**. Trước khi xóa luôn hỏi xác nhận (`Co`/`Khong`) kèm tên file, sự kiện (`VAO`/`RA`), mã thẻ, loại thẻ, thời gian và loại phương tiện; nếu chưa chọn ảnh nào thì nút không làm gì.
+  - Chỉ xóa ảnh đã chọn và dòng CSV khớp đúng `event` (`ENTRY`/`EXIT`) + đường dẫn chuẩn hóa (đọc/ghi bằng `csv` module nên đường dẫn có dấu phẩy/ngoặc kép vẫn đúng; header UTF-8 có BOM, không chèn BOM giữa file). Không xóa ảnh khác và không tự xóa sự kiện VAO/RA còn lại của cùng mã thẻ.
+  - Trước khi ghi lại CSV, ứng dụng tạo bản sao lưu `lich_su_gui_xe.csv.bak_<thời gian>` và ghi bằng file tạm + `os.replace` (atomic). Nếu cập nhật CSV lỗi thì **file ảnh và lịch sử trong app giữ nguyên**; nếu xóa file ảnh lỗi thì CSV được khôi phục từ bản gốc và ứng dụng báo lỗi, không thay đổi gì khác.
+  - Nếu file ảnh đã bị xóa/mất trước đó, hộp thoại xác nhận ghi rõ và ứng dụng vẫn cho xóa dòng CSV tương ứng.
+  - Sau khi xóa thành công: bỏ đúng bản ghi khỏi khung tương ứng, chọn ảnh gần nhất còn hợp lệ (hoặc hiển thị `0 / 0` nếu hết ảnh), tính lại số xe trong bãi từ các dòng `ENTRY`/`EXIT` còn lại và cập nhật thanh trạng thái.
+- File ảnh cũng có thể bị xóa tự động khi ghi ảnh thất bại (dọn file ghi dở) để lần chụp sau không bị trùng tên.
 - Nút **Lam moi** trên thanh trên cùng đọc lại `lich_su_gui_xe.csv` từ đầu (không nhân đôi ảnh đã có), cập nhật danh sách cổng COM, số xe trong bãi, dòng trạng thái nhận diện và thanh trạng thái (ghi rõ trạng thái camera, Arduino, model). Làm mới **không mở lại camera** và **không ngắt kết nối Arduino** đang chạy.
 - Khi khởi động, lịch sử trong CSV được tải sẵn vào 2 khung; nếu không đọc được CSV, thanh trạng thái báo lỗi và danh sách trong app được làm trống an toàn (file CSV không bị xóa).
 
@@ -106,7 +112,7 @@ Muốn build lại từ mã nguồn trên Windows: nhấp đúp hoặc chạy `b
 
 ## 7. Bộ cài đặt Windows (Setup) và gỡ cài đặt
 
-File `QuanLyGuiXeWebcam_Setup.exe` (Inno Setup, phiên bản ứng dụng `1.0.1`) cài đặt theo **từng người dùng**, không cần quyền admin:
+File `QuanLyGuiXeWebcam_Setup.exe` (Inno Setup, phiên bản ứng dụng `1.0.2`) cài đặt theo **từng người dùng**, không cần quyền admin:
 
 - Cài vào `%LOCALAPPDATA%\Programs\QuanLyGuiXeWebcam` (mặc định; có thể đổi trong bộ cài), **không dùng Program Files**.
 - Tạo shortcut trong **Start Menu**; shortcut **Desktop** là tùy chọn (task `desktopicon`, mặc định không tick).
@@ -132,7 +138,7 @@ Tại thư mục `exports`:
 py -m unittest discover -s tests -v
 ```
 
-Bộ test (34 test) dùng thiết bị giả lập (mock) cho OpenCV/Pillow/pyserial, kiểm tra: parser giao thức; CSV không có BOM ở giữa file; chống trùng tên ảnh; lưu ảnh thất bại không ghi CSV; đóng serial an toàn; ánh xạ lớp COCO (car/motorcycle/bus/truck); giải mã output YOLOX + NMS (lọc lớp không phải phương tiện); ghi `vehicle_type`/`vehicle_confidence` vào CSV; migrate CSV 5 cột cũ và đọc lại lịch sử cũ; service nhận diện chịu lỗi khi thiếu model hoặc inference lỗi; nút **Lam moi** gọi 2 lần không nhân đôi lịch sử, dựng lại chỉ số/parked UID và không mở lại camera/ngắt serial; CSV lỗi khi làm mới được xử lý an toàn; không còn nút mở thư mục và nút **Lam moi** được nối đúng vào `refresh_all`; đường dẫn dữ liệu khi chạy `.py`/`.exe` (LocalAppData); icon `.ico` đủ 7 kích thước 16–256 px, gắn icon cửa sổ và fallback an toàn khi thiếu icon; cấu hình installer per-user (`PrivilegesRequired=lowest`), không có `[UninstallDelete]` và build script có `--icon`/`--add-data icon`/`ISCC`. Không cần webcam, Arduino hay model ONNX thật để chạy test (test giải mã cần `numpy`, tự bỏ qua nếu thiếu).
+Bộ test (43 test) dùng thiết bị giả lập (mock) cho OpenCV/Pillow/pyserial, kiểm tra: parser giao thức; CSV không có BOM ở giữa file; chống trùng tên ảnh; lưu ảnh thất bại không ghi CSV; đóng serial an toàn; ánh xạ lớp COCO (car/motorcycle/bus/truck); giải mã output YOLOX + NMS (lọc lớp không phải phương tiện); ghi `vehicle_type`/`vehicle_confidence` vào CSV; migrate CSV 5 cột cũ và đọc lại lịch sử cũ; service nhận diện chịu lỗi khi thiếu model hoặc inference lỗi; nút **Lam moi** gọi 2 lần không nhân đôi lịch sử, dựng lại chỉ số/parked UID và không mở lại camera/ngắt serial; CSV lỗi khi làm mới được xử lý an toàn; 2 nút **Mo thu muc** trỏ đúng `_open_folder(DIR_ENTRY)` / `_open_folder(DIR_EXIT)`, nút **Lam moi** nối đúng vào `refresh_all`, nút `<` `>` của 2 khung gọi `_step_entry` / `_step_exit`; `_open_folder` tạo thư mục, dùng `os.startfile` trên Windows hoặc `xdg-open` trên hệ điều hành khác và hiện hộp thoại khi lỗi; 2 nút **Xoa anh** nối đúng `_delete_entry_image` / `_delete_exit_image`; hủy xác nhận không thay đổi gì; xóa ảnh vào/ra chỉ xóa đúng ảnh + đúng dòng CSV (kể cả đường dẫn có dấu phẩy), giữ ảnh và sự kiện còn lại, cập nhật chỉ số/counter/parked UID; lỗi backup/ghi CSV giữ nguyên ảnh và UI; lỗi xóa file ảnh thì rollback CSV; ảnh đã mất vẫn xóa được dòng CSV sau xác nhận; không có ảnh đang chọn thì không hỏi; đường dẫn dữ liệu khi chạy `.py`/`.exe` (LocalAppData); icon `.ico` đủ 7 kích thước 16–256 px, gắn icon cửa sổ và fallback an toàn khi thiếu icon; cấu hình installer per-user (`PrivilegesRequired=lowest`), không có `[UninstallDelete]` và build script có `--icon`/`--add-data icon`/`ISCC`. Không cần webcam, Arduino hay model ONNX thật để chạy test (test giải mã cần `numpy`, tự bỏ qua nếu thiếu).
 
 ## 9. Giấy phép model
 

@@ -18,6 +18,7 @@ Khong nhan dien bien so xe. Neu thieu model, app van chup anh va luu lich su.
 
 import csv
 import codecs
+import io
 import os
 import queue
 import shutil
@@ -81,6 +82,7 @@ def resolve_icon_path(ext: str = ".ico") -> str:
 
 BAUD_RATE = 9600
 MAX_PARKING_SLOTS = 20
+APP_VERSION = "1.0.2"
 CSV_HEADER = ["event", "uid", "card_type", "timestamp_str", "image_path", "vehicle_type", "vehicle_confidence"]
 # Header 5 cot cua ban cu (truoc khi them nhan dien phuong tien) - duoc migrate an toan
 LEGACY_CSV_HEADERS = [
@@ -126,6 +128,14 @@ def _unique_path(path: str) -> str:
     while os.path.exists(f"{stem}_{counter}{ext}"):
         counter += 1
     return f"{stem}_{counter}{ext}"
+
+
+def normalize_path_key(path: str) -> str:
+    """Chuan hoa duong dan de so khop giua CSV va ban ghi (khong phan biet hoa/thuong tren Windows)."""
+    try:
+        return os.path.normcase(os.path.abspath(os.path.normpath(str(path).strip())))
+    except (OSError, ValueError):
+        return str(path).strip()
 
 
 def ensure_csv_file(path: str = None) -> str:
@@ -631,7 +641,7 @@ class DetectionService:
 class ParkingWebcamApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("Ung dung Webcam Quan ly Gui xe - Nhom 6")
+        self.root.title(f"Ung dung Webcam Quan ly Gui xe - Nhom 6 (v{APP_VERSION})")
         self.root.geometry("1120x740")
         self.root.minsize(960, 640)
         self.root.configure(bg="#F3F4F6")
@@ -830,6 +840,10 @@ class ParkingWebcamApp:
         ).pack(side=tk.LEFT)
         tk.Label(
             header_in, text="Bam < > de xem lai", bg="white", fg="#6B7280", font=("Segoe UI", 8)
+        ).pack(side=tk.LEFT, padx=(8, 0))
+        tk.Button(
+            header_in, text="Mo thu muc", command=lambda: self._open_folder(DIR_ENTRY),
+            bg="#F3F4F6", fg="#374151", relief=tk.FLAT, font=("Segoe UI", 8), cursor="hand2"
         ).pack(side=tk.RIGHT)
 
         self.entry_img_label = tk.Label(
@@ -851,6 +865,10 @@ class ParkingWebcamApp:
             side=tk.LEFT, expand=True
         )
         tk.Button(nav_in, text=">", width=4, command=lambda: self._step_entry(1)).pack(side=tk.RIGHT)
+        tk.Button(
+            nav_in, text="Xoa anh", command=self._delete_entry_image, bg="#DC2626", fg="white",
+            font=("Segoe UI", 8, "bold"), relief=tk.FLAT, padx=8, cursor="hand2"
+        ).pack(side=tk.RIGHT, padx=(0, 6))
 
         # PHAN 3: DUOI PHAI - XE DI RA
         exit_card = tk.Frame(main, bg="white", bd=1, relief=tk.SOLID, padx=10, pady=8)
@@ -864,6 +882,10 @@ class ParkingWebcamApp:
         ).pack(side=tk.LEFT)
         tk.Label(
             header_out, text="Bam < > de xem lai", bg="white", fg="#6B7280", font=("Segoe UI", 8)
+        ).pack(side=tk.LEFT, padx=(8, 0))
+        tk.Button(
+            header_out, text="Mo thu muc", command=lambda: self._open_folder(DIR_EXIT),
+            bg="#F3F4F6", fg="#374151", relief=tk.FLAT, font=("Segoe UI", 8), cursor="hand2"
         ).pack(side=tk.RIGHT)
 
         self.exit_img_label = tk.Label(
@@ -885,6 +907,10 @@ class ParkingWebcamApp:
             side=tk.LEFT, expand=True
         )
         tk.Button(nav_out, text=">", width=4, command=lambda: self._step_exit(1)).pack(side=tk.RIGHT)
+        tk.Button(
+            nav_out, text="Xoa anh", command=self._delete_exit_image, bg="#DC2626", fg="white",
+            font=("Segoe UI", 8, "bold"), relief=tk.FLAT, padx=8, cursor="hand2"
+        ).pack(side=tk.RIGHT, padx=(0, 6))
 
     # ---------------- DIEU KHIEN NHAN DIEN ----------------
     def _update_detection_ui(self, snapshot):
@@ -1260,26 +1286,31 @@ class ParkingWebcamApp:
         self.exit_idx = -1
         self.parked_uids = set()
 
+    def _reset_panel(self, prefix: str):
+        """Dua 1 khung anh lich su ('entry' | 'exit') ve trang thai trong (neu UI da duoc tao)."""
+        if prefix == "entry":
+            info_default, empty_text = ENTRY_INFO_DEFAULT, "Chua co anh xe vao"
+            self.tk_entry_img = None
+        else:
+            info_default, empty_text = EXIT_INFO_DEFAULT, "Chua co anh xe ra"
+            self.tk_exit_img = None
+        counter = getattr(self, f"{prefix}_counter_var", None)
+        if counter is not None:
+            counter.set("0 / 0")
+        info = getattr(self, f"{prefix}_info_var", None)
+        if info is not None:
+            info.set(info_default)
+        label = getattr(self, f"{prefix}_img_label", None)
+        if label is not None:
+            try:
+                label.configure(image="", text=empty_text)
+            except Exception:
+                pass
+
     def _clear_history_panels(self):
-        """Dua 2 khung anh lich su ve trang thai trong (neu UI da duoc tao)."""
-        self.tk_entry_img = None
-        self.tk_exit_img = None
-        for prefix, info_default, empty_text in (
-            ("entry", ENTRY_INFO_DEFAULT, "Chua co anh xe vao"),
-            ("exit", EXIT_INFO_DEFAULT, "Chua co anh xe ra"),
-        ):
-            counter = getattr(self, f"{prefix}_counter_var", None)
-            if counter is not None:
-                counter.set("0 / 0")
-            info = getattr(self, f"{prefix}_info_var", None)
-            if info is not None:
-                info.set(info_default)
-            label = getattr(self, f"{prefix}_img_label", None)
-            if label is not None:
-                try:
-                    label.configure(image="", text=empty_text)
-                except Exception:
-                    pass
+        """Dua 2 khung anh lich su ve trang thai trong."""
+        self._reset_panel("entry")
+        self._reset_panel("exit")
 
     def _load_history(self) -> bool:
         """Doc lai toan bo CSV lich su tu dau (khong append trung).
@@ -1334,7 +1365,7 @@ class ParkingWebcamApp:
     # ---------------- HIEN THI & LAT ANH CU ----------------
     def _show_entry_record(self):
         if not self.entry_records or self.entry_idx < 0:
-            self.entry_counter_var.set("0 / 0")
+            self._reset_panel("entry")
             return
         rec = self.entry_records[self.entry_idx]
         frame = cv2.imread(rec["path"])
@@ -1348,7 +1379,7 @@ class ParkingWebcamApp:
 
     def _show_exit_record(self):
         if not self.exit_records or self.exit_idx < 0:
-            self.exit_counter_var.set("0 / 0")
+            self._reset_panel("exit")
             return
         rec = self.exit_records[self.exit_idx]
         frame = cv2.imread(rec["path"])
@@ -1371,6 +1402,203 @@ class ParkingWebcamApp:
             return
         self.exit_idx = (self.exit_idx + delta) % len(self.exit_records)
         self._show_exit_record()
+
+    # ---------------- XOA ANH DANG CHON ----------------
+    def _delete_entry_image(self) -> bool:
+        return self._delete_selected_image(True)
+
+    def _delete_exit_image(self) -> bool:
+        return self._delete_selected_image(False)
+
+    def _restore_csv_bytes(self, raw_bytes: bytes, backup_path: str = "") -> bool:
+        """Ghi lai nguyen ban bytes CSV cu (atomic) de rollback khi xoa file anh that bai."""
+        tmp_path = ""
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(HISTORY_CSV)), exist_ok=True)
+            tmp_path = _unique_path(HISTORY_CSV + ".rollback.tmp")
+            with open(tmp_path, "wb") as f:
+                f.write(raw_bytes)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, HISTORY_CSV)
+            return True
+        except Exception:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            if backup_path:
+                try:
+                    shutil.copy2(backup_path, HISTORY_CSV)
+                    return True
+                except Exception:
+                    pass
+            return False
+
+    def _recompute_parked_uids_from_csv(self):
+        """Tinh lai parked_uids tu cac dong ENTRY/EXIT con lai trong CSV (theo thu tu thoi gian)."""
+        parked = set()
+        try:
+            with open(HISTORY_CSV, "r", newline="", encoding="utf-8-sig", errors="replace") as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    path = (row.get("image_path") or "").strip()
+                    if not path or not os.path.exists(path):
+                        continue
+                    uid = (row.get("uid") or "").strip().upper()
+                    ev = (row.get("event") or "").strip()
+                    if ev == "ENTRY":
+                        parked.add(uid)
+                    elif ev == "EXIT":
+                        parked.discard(uid)
+        except (OSError, csv.Error):
+            return set(self.parked_uids)
+        return parked
+
+    def _delete_selected_image(self, is_entry: bool) -> bool:
+        """Xoa anh dang chon (theo < >) va dung dong CSV tuong ung, sau khi nguoi dung xac nhan."""
+        records = self.entry_records if is_entry else self.exit_records
+        idx = self.entry_idx if is_entry else self.exit_idx
+        event_name = "ENTRY" if is_entry else "EXIT"
+        tag = "VAO" if is_entry else "RA"
+        if not records or idx < 0 or idx >= len(records):
+            self.status_var.set("Khong co anh nao dang chon de xoa.")
+            return False
+        rec = records[idx]
+        image_path = str(rec.get("path") or "")
+        filename = os.path.basename(image_path) or image_path
+        image_exists = bool(image_path) and os.path.exists(image_path)
+        detail = (
+            f"Xoa anh da chon?\n\n"
+            f"Su kien: {tag} ({event_name})\n"
+            f"Ma the: {rec.get('uid', '')}\n"
+            f"Loai the: {rec.get('card_type', '')}\n"
+            f"Thoi gian: {rec.get('time', '')}\n"
+            f"Phuong tien: {format_vehicle_info(rec)}\n"
+            f"File: {image_path}\n\n"
+        )
+        if image_exists:
+            detail += (
+                "Chi anh nay va dong lich su CSV tuong ung bi xoa vinh vien (khong the hoan tac).\n"
+                "Cac anh khac va su kien VAO/RA lien quan duoc giu nguyen."
+            )
+        else:
+            detail += (
+                "File anh khong con ton tai tren dia; chi dong lich su CSV tuong ung se bi xoa.\n"
+                "Cac dong lich su khac duoc giu nguyen."
+            )
+        try:
+            confirmed = messagebox.askyesno("Xoa anh", detail)
+        except Exception:
+            confirmed = False
+        if not confirmed:
+            self.status_var.set("Da huy xoa anh.")
+            return False
+
+        # 1) Doc CSV, tim dung dong (event + duong dan chuan hoa), backup va ghi lai atomic.
+        #    Neu buoc CSV loi -> chua dong vao file anh, UI giu nguyen.
+        backup_path = ""
+        try:
+            with open(HISTORY_CSV, "rb") as f:
+                raw_bytes = f.read()
+            text = raw_bytes.decode("utf-8-sig", errors="replace")
+            rows = list(csv.reader(io.StringIO(text, newline="")))
+            if not rows:
+                raise ValueError("File CSV lich su rong")
+            header = [str(cell).strip().lower() for cell in rows[0]]
+            try:
+                ev_col = header.index("event")
+                path_col = header.index("image_path")
+            except ValueError:
+                ev_col, path_col = 0, 4
+            target_key = normalize_path_key(image_path)
+            match_i = -1
+            for i in range(1, len(rows)):
+                row = rows[i]
+                if len(row) <= max(ev_col, path_col):
+                    continue
+                if row[ev_col].strip() != event_name:
+                    continue
+                if normalize_path_key(row[path_col]) != target_key:
+                    continue
+                match_i = i
+                break
+            if match_i < 0:
+                raise ValueError("Khong tim thay dong CSV khop voi anh da chon")
+            new_rows = rows[:match_i] + rows[match_i + 1:]
+            os.makedirs(os.path.dirname(os.path.abspath(HISTORY_CSV)), exist_ok=True)
+            backup_path = _unique_path(f"{HISTORY_CSV}.bak_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
+            shutil.copy2(HISTORY_CSV, backup_path)
+            tmp_path = _unique_path(HISTORY_CSV + ".tmp")
+            try:
+                with open(tmp_path, "w", newline="", encoding="utf-8-sig") as f:
+                    csv.writer(f).writerows(new_rows)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, HISTORY_CSV)
+            except Exception:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                raise
+        except Exception as exc:
+            self.status_var.set(
+                f"Loi: Khong cap nhat duoc lich su CSV, chua xoa anh {filename}: {exc}"
+            )
+            return False
+
+        # 2) Xoa dung file anh da chon. Neu xoa file loi -> rollback CSV, giu nguyen UI.
+        if image_exists:
+            try:
+                os.remove(image_path)
+            except FileNotFoundError:
+                pass  # file da bi xoa truoc do -> van coi nhu thanh cong
+            except OSError as exc:
+                if self._restore_csv_bytes(raw_bytes, backup_path):
+                    self.status_var.set(
+                        f"Loi: Khong xoa duoc file anh {filename} ({exc}); da khoi phuc lich su CSV, khong thay doi gi."
+                    )
+                else:
+                    self.status_var.set(
+                        f"Loi: Khong xoa duoc file anh {filename} ({exc}) va khong khoi phuc duoc CSV. "
+                        f"Ban sao CSV: {backup_path}"
+                    )
+                return False
+
+        # 3) Cap nhat bo nho + giao dien (chi panel tuong ung; khong dung toi cap VAO/RA con lai).
+        records.pop(idx)
+        new_idx = min(idx, len(records) - 1) if records else -1
+        if is_entry:
+            self.entry_idx = new_idx
+            self._show_entry_record()
+        else:
+            self.exit_idx = new_idx
+            self._show_exit_record()
+        self.parked_uids = self._recompute_parked_uids_from_csv()
+        self._update_slot_label()
+        self.status_var.set(
+            f"Da xoa anh {tag} cua the {rec.get('uid', '')}: {filename} (da xoa dong lich su CSV tuong ung)."
+        )
+        return True
+
+    def _open_folder(self, folder_path: str):
+        """Mo thu muc anh trong File Explorer (Windows) / trinh quan ly file; tao thu muc neu chua co."""
+        try:
+            os.makedirs(folder_path, exist_ok=True)
+        except OSError as exc:
+            messagebox.showinfo("Thu muc anh", f"Khong tao duoc thu muc:\n{folder_path}\n\n{exc}")
+            return
+        try:
+            if os.name == "nt":
+                os.startfile(folder_path)
+            else:
+                import subprocess
+                subprocess.Popen(["xdg-open", folder_path])
+        except Exception:
+            messagebox.showinfo("Thu muc anh", f"Anh duoc luu tai:\n{folder_path}")
 
     def on_close(self):
         if self.closing:

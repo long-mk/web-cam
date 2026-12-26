@@ -692,6 +692,24 @@ class WebcamAppTests(unittest.TestCase):
             writer.writerow(appmod.CSV_HEADER)
             writer.writerows(rows)
 
+    def _prepare_history_app(self, rows):
+        """Tao app day du widget gia lap, nap lich su tu CSV (dung ham that)."""
+        self._write_history_csv(rows)
+        app = self.make_app()
+        app.root = mock.Mock()
+        app.entry_counter_var = FakeStatusVar()
+        app.entry_info_var = FakeStatusVar()
+        app.entry_img_label = mock.Mock()
+        app.exit_counter_var = FakeStatusVar()
+        app.exit_info_var = FakeStatusVar()
+        app.exit_img_label = mock.Mock()
+        app.tk_entry_img = None
+        app.tk_exit_img = None
+        del app._show_entry_record
+        del app._show_exit_record
+        app._load_history()
+        return app
+
     def test_refresh_all_twice_does_not_duplicate_and_rebuilds_state(self):
         img_dir = os.path.join(self.tmp.name, "imgs")
         os.makedirs(img_dir)
@@ -796,29 +814,325 @@ class WebcamAppTests(unittest.TestCase):
         self.assertIn("khong doc duoc CSV lich su", status)
         self.assertIn("Nhan dien: khong kha dung", status)
 
-    def test_folder_buttons_removed_and_refresh_button_wired(self):
+    def test_folder_buttons_restored_and_refresh_button_wired(self):
         source = APP_PATH.read_text(encoding="utf-8")
         tree = ast.parse(source)
-        button_texts = []
-        refresh_wired = False
+        buttons = []
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "Button":
+                text = None
+                cmd = None
                 for kw in node.keywords:
                     if kw.arg == "text" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
                         text = kw.value.value.strip()
-                        button_texts.append(text)
-                        if text == "Lam moi":
-                            cmd = next((k.value for k in node.keywords if k.arg == "command"), None)
-                            if isinstance(cmd, ast.Attribute) and cmd.attr == "refresh_all":
-                                refresh_wired = True
-        self.assertNotIn("Mo thu muc", button_texts)
-        self.assertNotIn("_open_folder", source)
-        self.assertIn("Lam moi", button_texts)
+                    elif kw.arg == "command":
+                        cmd = kw.value
+                if text is not None:
+                    buttons.append((text, cmd))
+        texts = [text for text, _ in buttons]
+        folder_targets = []
+        refresh_wired = False
+        nav_calls = set()
+        for text, cmd in buttons:
+            if text == "Mo thu muc":
+                # command phai la lambda goi self._open_folder(DIR_ENTRY | DIR_EXIT)
+                self.assertIsInstance(cmd, ast.Lambda)
+                call = cmd.body
+                self.assertIsInstance(call, ast.Call)
+                self.assertIsInstance(call.func, ast.Attribute)
+                self.assertEqual(call.func.attr, "_open_folder")
+                self.assertEqual(len(call.args), 1)
+                self.assertIsInstance(call.args[0], ast.Name)
+                folder_targets.append(call.args[0].id)
+            elif text == "Lam moi":
+                if isinstance(cmd, ast.Attribute) and cmd.attr == "refresh_all":
+                    refresh_wired = True
+            elif text in ("<", ">"):
+                self.assertIsInstance(cmd, ast.Lambda)
+                call = cmd.body
+                self.assertIsInstance(call, ast.Call)
+                if isinstance(call.func, ast.Attribute):
+                    nav_calls.add((text, call.func.attr))
+        self.assertEqual(texts.count("Mo thu muc"), 2)
+        self.assertEqual(sorted(folder_targets), ["DIR_ENTRY", "DIR_EXIT"])
+        self.assertIn("Lam moi", texts)
         self.assertTrue(refresh_wired)
-        self.assertIn("_step_entry", source)
-        self.assertIn("_step_exit", source)
+        self.assertEqual(texts.count("<"), 2)
+        self.assertEqual(texts.count(">"), 2)
+        self.assertIn(("<", "_step_entry"), nav_calls)
+        self.assertIn((">", "_step_entry"), nav_calls)
+        self.assertIn(("<", "_step_exit"), nav_calls)
+        self.assertIn((">", "_step_exit"), nav_calls)
         func_names = [n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
+        self.assertIn("_open_folder", func_names)
         self.assertIn("refresh_all", func_names)
+        self.assertIn("_step_entry", func_names)
+        self.assertIn("_step_exit", func_names)
+
+    def test_open_folder_creates_dir_and_uses_platform_opener(self):
+        app = self.make_app()
+        folder = os.path.join(self.tmp.name, "folder_smoke", "anh_vao")
+        with mock.patch.object(appmod.os, "startfile", create=True) as startfile, \
+                mock.patch.object(appmod.messagebox, "showinfo") as showinfo:
+            app._open_folder(folder)
+        self.assertTrue(os.path.isdir(folder))  # tao thu muc neu chua co
+        startfile.assert_called_once_with(folder)  # Windows: os.startfile
+        showinfo.assert_not_called()
+
+        # Loi mo Explorer -> hop thoai than thien voi duong dan, khong nem exception
+        folder2 = os.path.join(self.tmp.name, "folder_fail")
+        with mock.patch.object(appmod.os, "startfile", side_effect=OSError("no shell"), create=True), \
+                mock.patch.object(appmod.messagebox, "showinfo") as showinfo:
+            app._open_folder(folder2)
+        self.assertTrue(os.path.isdir(folder2))
+        showinfo.assert_called_once()
+        self.assertEqual(showinfo.call_args[0][0], "Thu muc anh")
+        self.assertIn(folder2, showinfo.call_args[0][1])
+
+        # Khong tao duoc thu muc -> bao loi, khong goi opener
+        folder3 = os.path.join(self.tmp.name, "denied")
+        with mock.patch.object(appmod.os, "makedirs", side_effect=OSError("denied")), \
+                mock.patch.object(appmod.os, "startfile", create=True) as startfile, \
+                mock.patch.object(appmod.messagebox, "showinfo") as showinfo:
+            app._open_folder(folder3)
+        startfile.assert_not_called()
+        showinfo.assert_called_once()
+        self.assertIn(folder3, showinfo.call_args[0][1])
+
+        # Non-Windows -> xdg-open qua subprocess.Popen
+        folder4 = os.path.join(self.tmp.name, "folder_posix")
+        with mock.patch.object(appmod.os, "name", "posix"), \
+                mock.patch("subprocess.Popen") as popen:
+            app._open_folder(folder4)
+        self.assertTrue(os.path.isdir(folder4))
+        popen.assert_called_once_with(["xdg-open", folder4])
+
+    # ---------- Xoa anh dang chon ----------
+    def test_delete_entry_cancel_keeps_file_csv_and_state(self):
+        img = os.path.join(self.tmp.name, "a.jpg")
+        Path(img).write_bytes(b"img-a")
+        rows = [["ENTRY", "U1", "LUOT", "02/01/2026 03:04:00", img, "car", "0.80"]]
+        app = self._prepare_history_app(rows)
+        app.entry_idx = 0
+        before_csv = Path(appmod.HISTORY_CSV).read_bytes()
+        with mock.patch.object(appmod.messagebox, "askyesno", return_value=False) as ask:
+            self.assertFalse(app._delete_entry_image())
+        ask.assert_called_once()
+        title, msg = ask.call_args[0][0], ask.call_args[0][1]
+        self.assertEqual(title, "Xoa anh")
+        for part in ("ENTRY", "U1", "LUOT", "02/01/2026 03:04:00", "car (0.80)", "a.jpg"):
+            self.assertIn(part, msg)
+        self.assertTrue(os.path.exists(img))
+        self.assertEqual(Path(appmod.HISTORY_CSV).read_bytes(), before_csv)
+        self.assertEqual(len(app.entry_records), 1)
+        self.assertEqual(app.entry_idx, 0)
+        self.assertEqual(app.parked_uids, {"U1"})
+        self.assertEqual(app.status_var.get(), "Da huy xoa anh.")
+        self.assertEqual([n for n in os.listdir(self.tmp.name) if ".bak_" in n or n.endswith(".tmp")], [])
+
+    def test_delete_selected_entry_removes_only_that_image_and_csv_row(self):
+        quoted_dir = os.path.join(self.tmp.name, "imgs, quoted")
+        os.makedirs(quoted_dir)
+        img_a = os.path.join(self.tmp.name, "a.jpg")
+        img_b = os.path.join(quoted_dir, "b (quoted).jpg")  # duong dan co dau phay -> CSV phai quote
+        img_c = os.path.join(self.tmp.name, "c.jpg")
+        for p in (img_a, img_b, img_c):
+            Path(p).write_bytes(b"fake-jpeg")
+        rows = [
+            ["ENTRY", "U1", "LUOT", "02/01/2026 03:04:00", img_a, "car", "0.80"],
+            ["ENTRY", "U2", "NGAY", "02/01/2026 03:04:01", img_b, "truck", "0.70"],
+            ["EXIT", "U1", "LUOT", "02/01/2026 03:05:00", img_c, "", ""],
+        ]
+        app = self._prepare_history_app(rows)
+        self.assertEqual(app.parked_uids, {"U2"})
+        app._update_slot_label = mock.Mock()
+        orig_raw = Path(appmod.HISTORY_CSV).read_bytes()
+        app.entry_idx = 1  # chon U2 (duong dan co dau phay -> nam trong field CSV duoc quote)
+        with mock.patch.object(appmod.messagebox, "askyesno", return_value=True) as ask:
+            self.assertTrue(app._delete_entry_image())
+        self.assertEqual(ask.call_args[0][0], "Xoa anh")
+        self.assertFalse(os.path.exists(img_b))
+        self.assertTrue(os.path.exists(img_a))
+        self.assertTrue(os.path.exists(img_c))
+
+        raw = Path(appmod.HISTORY_CSV).read_bytes()
+        self.assertTrue(raw.startswith(BOM))
+        self.assertEqual(raw.count(BOM), 1)
+        with open(appmod.HISTORY_CSV, "r", newline="", encoding="utf-8-sig") as f:
+            out_rows = list(csv.reader(f))
+        self.assertEqual(out_rows[0], appmod.CSV_HEADER)
+        self.assertEqual(len(out_rows), 3)
+        self.assertEqual(out_rows[1][:2], ["ENTRY", "U1"])
+        self.assertEqual(out_rows[1][4], img_a)
+        self.assertEqual(out_rows[2][:2], ["EXIT", "U1"])
+        self.assertEqual(out_rows[2][4], img_c)
+
+        backups = [n for n in os.listdir(self.tmp.name) if n.startswith("lich_su_gui_xe.csv.bak_")]
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(Path(self.tmp.name, backups[0]).read_bytes(), orig_raw)
+
+        self.assertEqual([r["uid"] for r in app.entry_records], ["U1"])
+        self.assertEqual(app.entry_idx, 0)
+        self.assertEqual(len(app.exit_records), 1)
+        self.assertEqual(app.exit_idx, 0)
+        self.assertEqual(app.parked_uids, set())  # U1 vao roi U1 ra -> khong con trong bai
+        app._update_slot_label.assert_called_once()
+        self.assertEqual(app.entry_counter_var.get(), "1 / 1")
+        self.assertIn("U1", app.entry_info_var.get())
+        self.assertIn("Da xoa anh VAO", app.status_var.get())
+        self.assertIn("U2", app.status_var.get())
+        self.assertEqual([n for n in os.listdir(self.tmp.name) if n.endswith(".tmp")], [])
+
+    def test_delete_exit_does_not_affect_entry_image(self):
+        img_e = os.path.join(self.tmp.name, "e.jpg")
+        img_x = os.path.join(self.tmp.name, "x.jpg")
+        Path(img_e).write_bytes(b"entry")
+        Path(img_x).write_bytes(b"exit")
+        rows = [
+            ["ENTRY", "U1", "LUOT", "02/01/2026 03:04:00", img_e, "car", "0.80"],
+            ["EXIT", "U1", "LUOT", "02/01/2026 03:05:00", img_x, "", ""],
+        ]
+        app = self._prepare_history_app(rows)
+        self.assertEqual(app.parked_uids, set())
+        app._update_slot_label = mock.Mock()
+        app.exit_idx = 0
+        with mock.patch.object(appmod.messagebox, "askyesno", return_value=True):
+            self.assertTrue(app._delete_exit_image())
+        self.assertFalse(os.path.exists(img_x))
+        self.assertTrue(os.path.exists(img_e))
+        self.assertEqual(len(app.entry_records), 1)
+        self.assertEqual(app.entry_idx, 0)
+        self.assertEqual(app.exit_records, [])
+        self.assertEqual(app.exit_idx, -1)
+        self.assertEqual(app.parked_uids, {"U1"})
+        app._update_slot_label.assert_called_once()
+        self.assertEqual(app.exit_counter_var.get(), "0 / 0")
+        self.assertEqual(app.exit_info_var.get(), appmod.EXIT_INFO_DEFAULT)
+        self.assertEqual(app.entry_counter_var.get(), "0 / 0")  # panel VAO khong bi dung toi
+        with open(appmod.HISTORY_CSV, "r", newline="", encoding="utf-8-sig") as f:
+            out_rows = list(csv.reader(f))
+        self.assertEqual(len(out_rows), 2)
+        self.assertEqual(out_rows[1][0], "ENTRY")
+        self.assertEqual(out_rows[1][4], img_e)
+        self.assertIn("Da xoa anh RA", app.status_var.get())
+
+    def test_delete_csv_failure_preserves_image_and_ui(self):
+        img = os.path.join(self.tmp.name, "only.jpg")
+        Path(img).write_bytes(b"img")
+        rows = [["ENTRY", "U1", "LUOT", "02/01/2026 03:04:00", img, "car", "0.80"]]
+        app = self._prepare_history_app(rows)
+        app.entry_idx = 0
+        orig_raw = Path(appmod.HISTORY_CSV).read_bytes()
+
+        # Loi tao backup CSV
+        with mock.patch.object(appmod.messagebox, "askyesno", return_value=True), \
+                mock.patch.object(appmod.shutil, "copy2", side_effect=PermissionError("denied")):
+            self.assertFalse(app._delete_entry_image())
+        self.assertTrue(os.path.exists(img))
+        self.assertEqual(Path(appmod.HISTORY_CSV).read_bytes(), orig_raw)
+        self.assertEqual(len(app.entry_records), 1)
+        self.assertEqual(app.entry_idx, 0)
+        self.assertIn("Khong cap nhat duoc lich su CSV", app.status_var.get())
+
+        # Loi ghi file tam / os.replace (dia day...)
+        with mock.patch.object(appmod.messagebox, "askyesno", return_value=True), \
+                mock.patch.object(appmod.os, "replace", side_effect=OSError("disk full")):
+            self.assertFalse(app._delete_entry_image())
+        self.assertTrue(os.path.exists(img))
+        self.assertEqual(Path(appmod.HISTORY_CSV).read_bytes(), orig_raw)
+        self.assertEqual(len(app.entry_records), 1)
+        self.assertEqual(app.entry_idx, 0)
+        self.assertEqual(app.parked_uids, {"U1"})
+        self.assertIn("Khong cap nhat duoc lich su CSV", app.status_var.get())
+        self.assertEqual([n for n in os.listdir(self.tmp.name) if n.endswith(".tmp")], [])
+
+    def test_delete_image_failure_rolls_back_csv_keeps_state(self):
+        img = os.path.join(self.tmp.name, "locked.jpg")
+        Path(img).write_bytes(b"locked-img")
+        rows = [["ENTRY", "U1", "LUOT", "02/01/2026 03:04:00", img, "car", "0.80"]]
+        app = self._prepare_history_app(rows)
+        app.entry_idx = 0
+        orig_raw = Path(appmod.HISTORY_CSV).read_bytes()
+        real_remove = os.remove
+
+        def fake_remove(path):
+            if os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(img)):
+                raise PermissionError("file dang mo")
+            return real_remove(path)
+
+        with mock.patch.object(appmod.messagebox, "askyesno", return_value=True), \
+                mock.patch.object(appmod.os, "remove", side_effect=fake_remove):
+            self.assertFalse(app._delete_entry_image())
+        self.assertTrue(os.path.exists(img))
+        self.assertEqual(Path(appmod.HISTORY_CSV).read_bytes(), orig_raw)  # CSV rollback nguyen ban
+        self.assertEqual(len(app.entry_records), 1)
+        self.assertEqual(app.entry_idx, 0)
+        self.assertEqual(app.parked_uids, {"U1"})
+        status = app.status_var.get()
+        self.assertIn("Khong xoa duoc file anh", status)
+        self.assertIn("khoi phuc lich su CSV", status)
+        self.assertEqual([n for n in os.listdir(self.tmp.name) if n.endswith(".tmp")], [])
+        backups = [n for n in os.listdir(self.tmp.name) if n.startswith("lich_su_gui_xe.csv.bak_")]
+        self.assertEqual(len(backups), 1)
+
+    def test_delete_missing_image_removes_csv_row_with_notice(self):
+        img = os.path.join(self.tmp.name, "missing_later.jpg")
+        Path(img).write_bytes(b"img")
+        rows = [["EXIT", "U1", "LUOT", "02/01/2026 03:05:00", img, "", ""]]
+        app = self._prepare_history_app(rows)
+        self.assertEqual(len(app.exit_records), 1)
+        app.exit_idx = 0
+        os.remove(img)  # anh bi mat sau khi app da nap lich su
+        orig_raw = Path(appmod.HISTORY_CSV).read_bytes()
+
+        with mock.patch.object(appmod.messagebox, "askyesno", return_value=False) as ask:
+            self.assertFalse(app._delete_exit_image())
+        self.assertIn("khong con ton tai", ask.call_args[0][1])
+        self.assertEqual(Path(appmod.HISTORY_CSV).read_bytes(), orig_raw)
+        self.assertEqual(len(app.exit_records), 1)
+
+        with mock.patch.object(appmod.messagebox, "askyesno", return_value=True) as ask:
+            self.assertTrue(app._delete_exit_image())
+        self.assertIn("khong con ton tai", ask.call_args[0][1])
+        self.assertEqual(app.exit_records, [])
+        self.assertEqual(app.exit_idx, -1)
+        self.assertEqual(app.exit_counter_var.get(), "0 / 0")
+        self.assertEqual(app.parked_uids, set())
+        with open(appmod.HISTORY_CSV, "r", newline="", encoding="utf-8-sig") as f:
+            out_rows = list(csv.reader(f))
+        self.assertEqual(len(out_rows), 1)  # chi con header
+        self.assertIn("Da xoa anh RA", app.status_var.get())
+
+    def test_delete_without_selection_is_noop(self):
+        appmod.ensure_storage()
+        app = self.make_app()
+        with mock.patch.object(appmod.messagebox, "askyesno") as ask:
+            self.assertFalse(app._delete_entry_image())
+            self.assertFalse(app._delete_exit_image())
+        ask.assert_not_called()
+        self.assertIn("Khong co anh nao", app.status_var.get())
+
+    def test_delete_buttons_wired_to_correct_handlers(self):
+        source = APP_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        delete_cmds = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "Button":
+                text = None
+                cmd = None
+                for kw in node.keywords:
+                    if kw.arg == "text" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                        text = kw.value.value.strip()
+                    elif kw.arg == "command":
+                        cmd = kw.value
+                if text == "Xoa anh":
+                    delete_cmds.append(cmd.attr if isinstance(cmd, ast.Attribute) else None)
+        self.assertEqual(sorted(delete_cmds), ["_delete_entry_image", "_delete_exit_image"])
+        func_names = [n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
+        for name in ("_delete_entry_image", "_delete_exit_image", "_delete_selected_image",
+                     "_restore_csv_bytes", "_recompute_parked_uids_from_csv"):
+            self.assertIn(name, func_names)
+        self.assertIn('APP_VERSION = "1.0.2"', source)
 
     # ---------- Icon / duong dan du lieu / installer ----------
     def test_data_dir_source_and_frozen_uses_localappdata(self):
@@ -888,7 +1202,7 @@ class WebcamAppTests(unittest.TestCase):
         self.assertIn(r"DefaultDirName={localappdata}\Programs\{#MyAppDirName}", text)
         self.assertNotIn("{pf}", text)
         self.assertNotIn("{commonpf}", text)
-        self.assertIn('#define MyAppVersion "1.0.1"', text)
+        self.assertIn('#define MyAppVersion "1.0.2"', text)
         self.assertIn('SetupIconFile=..\\icon\\QuanLyGuiXeWebcam.ico', text)
         self.assertIn('Name: "desktopicon"', text)
         self.assertIn("Tasks: desktopicon", text)

@@ -7,7 +7,7 @@
 ; - Bien dich: "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\QuanLyGuiXeWebcam.iss
 
 #define MyAppName "Quản lý gửi xe Webcam - Nhóm 6"
-#define MyAppVersion "1.0.1"
+#define MyAppVersion "1.0.2"
 #define MyAppPublisher "Nhóm 6"
 #define MyAppExeName "QuanLyGuiXe_Webcam.exe"
 #define MyAppDirName "QuanLyGuiXeWebcam"
@@ -19,7 +19,7 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-VersionInfoVersion=1.0.1.0
+VersionInfoVersion=1.0.2.0
 VersionInfoProductName={#MyAppName}
 VersionInfoProductVersion={#MyAppVersion}
 VersionInfoCompany={#MyAppPublisher}
