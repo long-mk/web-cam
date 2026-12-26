@@ -32,6 +32,7 @@ fake_cv2.putText = lambda *args, **kwargs: None
 fake_cv2.rectangle = lambda *args, **kwargs: None
 fake_cv2.resize = lambda frame, size, **kwargs: frame
 fake_cv2.INTER_LINEAR = 1
+fake_cv2.flip = lambda frame, code: frame[:, ::-1] if code == 1 else frame
 fake_cv2.VideoCapture = lambda source: None
 sys.modules["cv2"] = fake_cv2
 
@@ -181,6 +182,7 @@ class WebcamAppTests(unittest.TestCase):
         app.detection_service = None
         app.detect_summary_var = FakeStatusVar()
         app.detection_enabled_var = types.SimpleNamespace(get=lambda: True)
+        app.mirror_enabled_var = types.SimpleNamespace(get=lambda: False)
         app.camera_service = None
         app._cam_ui_state = None
         app._cam_ui_error = ""
@@ -1292,6 +1294,90 @@ class WebcamAppTests(unittest.TestCase):
         self.assertEqual(app.live_canvas.configure.call_count, calls_after_first)
         self.assertEqual(app.status_var.get(), first_status)
 
+    def test_mirror_toggle_default_off_flips_live_detection_and_saved_frame(self):
+        np = appmod.np
+        if np is None:
+            self.skipTest("numpy khong co san")
+        source = APP_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        self.assertIn("self.mirror_enabled_var = tk.BooleanVar(value=False)", source)
+        mirror_wired = False
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "Checkbutton"):
+                for kw in node.keywords:
+                    if (kw.arg == "text" and isinstance(kw.value, ast.Constant)
+                            and kw.value.value == "Lật ngang ảnh camera"):
+                        mirror_wired = True
+        self.assertTrue(mirror_wired)
+
+        raw = np.array([
+            [[1, 10, 100], [2, 20, 200], [3, 30, 250]],
+            [[4, 40, 110], [5, 50, 210], [6, 60, 240]],
+        ], dtype=np.uint8)
+        expected_flipped = raw[:, ::-1, :].copy()
+        submitted, rendered, detected, saved = [], [], [], []
+
+        def write_image(path, frame):
+            saved.append(frame.copy())
+            write_fake_image(path, frame)
+            return True
+
+        det_snap = {
+            "loaded": True, "enabled": True,
+            "detections": [{"class_id": 2, "label": "car", "score": 0.9, "box": (1, 0, 1, 2)}],
+            "shape": raw.shape,
+        }
+
+        def detect_now(frame):
+            detected.append(frame.copy())
+            return det_snap["detections"]
+
+        service = types.SimpleNamespace(
+            enabled=True,
+            submit_frame=lambda frame: submitted.append(frame.copy()),
+            snapshot=lambda: det_snap,
+            detect_now=detect_now,
+        )
+        snap = {
+            "state": "streaming", "frame": raw.copy(), "mode": "Camera 0 (tích hợp)",
+            "error": "", "frame_seq": 1, "generation": 1, "active": True,
+        }
+        app = self.make_app()
+        app.root = mock.Mock()
+        app.live_canvas = mock.Mock()
+        app.btn_camera = mock.Mock()
+        app.tk_live_img = None
+        app.camera_service = types.SimpleNamespace(snapshot=lambda: snap)
+        app.detection_service = service
+        app.detect_summary_var = FakeStatusVar()
+        app._update_detection_ui = lambda _snapshot: None
+        app._render_cv_image = lambda frame, label, target: rendered.append(frame.copy())
+
+        # Mac dinh tat: live, detection va current_frame giu nguyen huong goc.
+        app.mirror_enabled_var = types.SimpleNamespace(get=lambda: False)
+        app._update_live_frame()
+        np.testing.assert_array_equal(submitted[-1], raw)
+        np.testing.assert_array_equal(rendered[-1], raw)
+        np.testing.assert_array_equal(app.current_frame, raw)
+
+        # Bat lat ngang: cung mot khung da lat di vao live view, detection va anh su kien.
+        app.mirror_enabled_var = types.SimpleNamespace(get=lambda: True)
+        app._update_live_frame()
+        np.testing.assert_array_equal(submitted[-1], expected_flipped)
+        np.testing.assert_array_equal(rendered[-1], expected_flipped)
+        np.testing.assert_array_equal(app.current_frame, expected_flipped)
+
+        appmod.cv2.imwrite = write_image
+        with mock.patch.object(appmod, "datetime", FakeDatetime):
+            self.assertTrue(app._capture_and_save(True, "A7FF5277", "02/01/2026 03:04:05"))
+        np.testing.assert_array_equal(detected[-1], expected_flipped)
+        np.testing.assert_array_equal(saved[-1], expected_flipped)
+        with open(appmod.HISTORY_CSV, "r", newline="", encoding="utf-8-sig") as f:
+            rows = list(csv.reader(f))
+        self.assertEqual(rows[1][0], "ENTRY")
+        self.assertEqual(rows[1][5], "car")
+
     def test_start_camera_validates_wifi_url_and_uses_service(self):
         app = self.make_app()
         app.live_canvas = mock.Mock()
@@ -1603,7 +1689,8 @@ class WebcamAppTests(unittest.TestCase):
         }
         expected = {
             "Kết nối mạch", "Ngắt kết nối", "Bật camera", "Tắt camera", "Thử RA", "Thử VÀO", "Làm mới",
-            "CAMERA TRỰC TIẾP", "Nhận diện phương tiện", "Ngưỡng tin cậy:", "Đang mở camera...",
+            "CAMERA TRỰC TIẾP", "Nhận diện phương tiện", "Lật ngang ảnh camera",
+            "Ngưỡng tin cậy:", "Đang mở camera...",
             "ẢNH XE ĐI VÀO", "ẢNH XE ĐI RA", "Bấm < > để xem lại", "Mở thư mục", "Xóa ảnh",
             "Chưa có ảnh xe vào", "Chưa có ảnh xe ra", "Camera 0 (tích hợp)",
             "Camera 1 (USB / điện thoại)", "Camera 2 (USB / điện thoại)", "Điện thoại (Wi-Fi)",
@@ -1613,7 +1700,8 @@ class WebcamAppTests(unittest.TestCase):
             self.assertIn(text, literals, text)
         stale = {
             "Ket noi mach", "Ngat ket noi", "Bat cam", "Tat cam", "Test RA", "Test VAO", "Lam moi",
-            "CAMERA TRUC TIEP", "Nhan dien phuong tien", "Nguong tin cay:", "Dang mo camera...",
+            "CAMERA TRUC TIEP", "Nhan dien phuong tien", "Lat ngang anh camera",
+            "Nguong tin cay:", "Dang mo camera...",
             "ANH XE DI VAO", "ANH XE DI RA", "Bam < > de xem lai", "Mo thu muc", "Xoa anh",
             "Chua co anh xe vao", "Chua co anh xe ra", "Cam 0 (Laptop)", "Cam 1 (USB / DT)",
             "Cam 2 (USB / DT)", "Link DT (Wi-Fi)", "Lam moi",

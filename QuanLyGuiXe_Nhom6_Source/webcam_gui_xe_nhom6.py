@@ -901,6 +901,7 @@ class ParkingWebcamApp:
         self.closing = False
 
         # Nhan dien phuong tien (YOLOX-s COCO) - model duoc tai o thread nen
+        self.mirror_enabled_var = tk.BooleanVar(value=False)
         self.detection_enabled_var = tk.BooleanVar(value=True)
         self.detection_threshold_var = tk.DoubleVar(value=DETECTION_CONF_DEFAULT)
         self.detection_service = DetectionService()
@@ -1051,6 +1052,11 @@ class ParkingWebcamApp:
             command=self._on_detection_toggle, bg="white", activebackground="white",
             font=("Segoe UI", 9), cursor="hand2"
         ).pack(side=tk.LEFT)
+        tk.Checkbutton(
+            det_bar, text="Lật ngang ảnh camera", variable=self.mirror_enabled_var,
+            command=self._on_mirror_toggle, bg="white", activebackground="white",
+            font=("Segoe UI", 9), cursor="hand2"
+        ).pack(side=tk.LEFT, padx=(12, 0))
         tk.Label(
             det_bar, text="Ngưỡng tin cậy:", bg="white", fg="#374151", font=("Segoe UI", 9)
         ).pack(side=tk.LEFT, padx=(12, 2))
@@ -1168,6 +1174,12 @@ class ParkingWebcamApp:
             self._update_detection_ui(service.snapshot())
         else:
             self._update_detection_ui({"loaded": True, "enabled": enabled, "detections": []})
+
+    def _on_mirror_toggle(self):
+        enabled = bool(self.mirror_enabled_var.get())
+        self.status_var.set(
+            "Đã bật lật ngang ảnh camera." if enabled else "Đã tắt lật ngang ảnh camera."
+        )
 
     def _on_threshold_change(self, value):
         service = getattr(self, "detection_service", None)
@@ -1318,6 +1330,17 @@ class ParkingWebcamApp:
             self.tk_live_img = None
             self._cam_ui_state = CAMERA_STATE_STOPPED
 
+    def _apply_mirror_if_enabled(self, frame):
+        """Lat ngang khung hinh mot lan truoc khi hien thi / nhan dien / luu anh su kien."""
+        var = getattr(self, "mirror_enabled_var", None)
+        try:
+            enabled = bool(var.get()) if var is not None else False
+        except Exception:
+            enabled = False
+        if enabled and frame is not None:
+            return cv2.flip(frame, 1)
+        return frame
+
     def _update_live_frame(self):
         if self.closing:
             return
@@ -1330,6 +1353,9 @@ class ParkingWebcamApp:
             state = snap.get("state")
             frame = snap.get("frame")
             if state == CAMERA_STATE_STREAMING and frame is not None:
+                # Lat ngang ngay tu khung goc: current_frame, nhan dien, live view va anh su kien
+                # deu dung cung mot huong anh.
+                frame = self._apply_mirror_if_enabled(frame)
                 now_str = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
                 # Ve dong thoi gian nho o goc tren trai khung anh
                 cv2.putText(
