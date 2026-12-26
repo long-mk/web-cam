@@ -109,6 +109,37 @@ class FakeConnection:
         self.closed = True
 
 
+class FakeCapture:
+    """VideoCapture gia lap cho CameraCaptureService (khong can webcam)."""
+
+    def __init__(self, frames=None, opened=True, read_fn=None):
+        self.frames = list(frames or [])
+        self.opened = opened
+        self.read_fn = read_fn
+        self.released = False
+        self.release_thread = None
+        self.isopened_threads = []
+        self.read_threads = []
+        self.read_calls = 0
+
+    def isOpened(self):
+        self.isopened_threads.append(threading.current_thread().ident)
+        return self.opened
+
+    def read(self):
+        self.read_calls += 1
+        self.read_threads.append(threading.current_thread().ident)
+        if self.read_fn is not None:
+            return self.read_fn(self)
+        if self.frames:
+            return self.frames.pop(0)
+        return False, None
+
+    def release(self):
+        self.released = True
+        self.release_thread = threading.current_thread().ident
+
+
 def write_fake_image(path, frame):
     with open(path, "wb") as f:
         f.write(b"fake-jpeg")
@@ -150,7 +181,18 @@ class WebcamAppTests(unittest.TestCase):
         app.detection_service = None
         app.detect_summary_var = FakeStatusVar()
         app.detection_enabled_var = types.SimpleNamespace(get=lambda: True)
+        app.camera_service = None
+        app._cam_ui_state = None
+        app._cam_ui_error = ""
         return app
+
+    def _wait_until(self, predicate, timeout=3.0, interval=0.01):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if predicate():
+                return True
+            time.sleep(interval)
+        return bool(predicate())
 
     # ---------- Compile / AST ----------
     def test_source_parses_and_compiles(self):
@@ -393,12 +435,11 @@ class WebcamAppTests(unittest.TestCase):
         app.closing = True
         root = mock.Mock()
         app.root = root
-        app.cam_running = True
-        app.cap = mock.Mock()
+        app.camera_service = mock.Mock()
         app._update_live_frame()
         app._process_event_queue()
         root.after.assert_not_called()
-        app.cap.read.assert_not_called()
+        app.camera_service.snapshot.assert_not_called()
 
     # ---------- Nhan dien phuong tien (YOLOX-s COCO) ----------
     def test_coco_vehicle_mapping_and_threshold_clamp(self):
@@ -761,15 +802,16 @@ class WebcamAppTests(unittest.TestCase):
 
         # Goi lan 2 (camera + serial dang hoat dong) -> khong nhan doi, khong ngat/mo lai
         app.serial_running = True
-        app.cam_running = True
-        app.cap = mock.Mock()
+        app.camera_service = types.SimpleNamespace(snapshot=lambda: {
+            "state": "streaming", "mode": "Cam 0 (Laptop)", "error": "", "frame": None,
+        })
         app.refresh_all()
         self.assertEqual((len(app.entry_records), len(app.exit_records)), (4, 2))
         self.assertEqual(app.entry_idx, 3)
         self.assertEqual(app.exit_idx, 1)
         self.assertEqual(app.parked_uids, {"U1", "U3"})
         status = app.status_var.get()
-        self.assertIn("Camera: dang bat", status)
+        self.assertIn("Camera: dang hoat dong (Cam 0 (Laptop))", status)
         self.assertIn("Arduino: da ket noi (COM3)", status)
         for called in (app.start_camera, app.stop_camera, app._connect_serial, app._disconnect_serial):
             called.assert_not_called()
@@ -906,6 +948,433 @@ class WebcamAppTests(unittest.TestCase):
             app._open_folder(folder4)
         self.assertTrue(os.path.isdir(folder4))
         popen.assert_called_once_with(["xdg-open", folder4])
+
+    # ---------- Camera worker (khong chan Tk) ----------
+    @unittest.skipUnless(appmod.np is not None, "can numpy cho frame gia")
+    def test_camera_service_opens_and_reads_in_worker_thread(self):
+        np = appmod.np
+        main_ident = threading.current_thread().ident
+
+        def read_fn(cap):
+            time.sleep(0.005)
+            return True, np.full((8, 12, 3), (cap.read_calls % 200) + 1, dtype=np.uint8)
+
+        cap = FakeCapture(read_fn=read_fn)
+        factory = mock.Mock(return_value=cap)
+        service = appmod.CameraCaptureService(capture_factory=factory)
+        try:
+            self.assertTrue(service.start(0, "Cam 0 (Laptop)"))
+            self.assertTrue(self._wait_until(lambda: service.snapshot()["frame_seq"] >= 3))
+            snap = service.snapshot()
+            self.assertEqual(snap["state"], "streaming")
+            self.assertEqual(snap["mode"], "Cam 0 (Laptop)")
+            self.assertIsNotNone(snap["frame"])
+            self.assertNotEqual(cap.isopened_threads[0], main_ident)  # mo capture trong worker
+            self.assertNotEqual(cap.read_threads[0], main_ident)  # doc frame trong worker
+            self.assertEqual(cap.isopened_threads[0], cap.read_threads[0])
+            self.assertTrue(all(t == cap.read_threads[0] for t in cap.read_threads))
+            factory.assert_called_once_with(0)
+            # snapshot tra ban sao frame
+            snap["frame"][:] = 0
+            snap2 = service.snapshot()
+            self.assertNotEqual(int(snap2["frame"][0, 0, 0]), 0)
+            self.assertFalse(cap.released)
+            service.stop()
+            self.assertTrue(self._wait_until(lambda: service.snapshot()["state"] == "stopped"))
+            self.assertTrue(cap.released)
+            self.assertEqual(cap.release_thread, cap.read_threads[0])  # worker tu release
+            self.assertNotEqual(cap.release_thread, main_ident)
+        finally:
+            service.stop()
+
+    @unittest.skipUnless(appmod.np is not None, "can numpy cho frame gia")
+    def test_camera_service_stop_nonblocking_and_stale_frame_not_published(self):
+        np = appmod.np
+        main_ident = threading.current_thread().ident
+        entered = threading.Event()
+        release_gate = threading.Event()
+
+        def read_fn(cap):
+            entered.set()
+            release_gate.wait(3.0)
+            return True, np.full((6, 6, 3), 55, dtype=np.uint8)  # frame den muon sau khi stop
+
+        cap = FakeCapture(read_fn=read_fn)
+        service = appmod.CameraCaptureService(capture_factory=lambda source: cap)
+        try:
+            self.assertTrue(service.start(0, "Cam 0 (Laptop)"))
+            self.assertTrue(entered.wait(2.0))
+            t0 = time.time()
+            service.stop()
+            self.assertLess(time.time() - t0, 0.2)  # stop khong join/release tren Tk thread
+            snap = service.snapshot()
+            self.assertIn(snap["state"], ("stopping", "stopped"))
+            self.assertIsNone(snap["frame"])
+            self.assertFalse(cap.released)
+            self.assertIsNone(cap.release_thread)
+            release_gate.set()
+            self.assertTrue(self._wait_until(lambda: service.snapshot()["state"] == "stopped"))
+            snap = service.snapshot()
+            self.assertIsNone(snap["frame"])  # frame cu den muon khong duoc publish
+            self.assertEqual(snap["frame_seq"], 0)
+            self.assertTrue(cap.released)
+            self.assertNotEqual(cap.release_thread, main_ident)
+        finally:
+            release_gate.set()
+            service.stop()
+
+    @unittest.skipUnless(appmod.np is not None, "can numpy cho frame gia")
+    def test_camera_service_read_failures_set_error_without_busy_spin(self):
+        cap_empty = FakeCapture(read_fn=lambda cap: (False, None))
+        service = appmod.CameraCaptureService(
+            capture_factory=lambda source: cap_empty, open_timeout_ms=100, read_timeout_ms=100
+        )
+        try:
+            self.assertTrue(service.start(0, "Cam 0 (Laptop)"))
+            self.assertTrue(self._wait_until(lambda: service.snapshot()["state"] == "error"))
+            snap = service.snapshot()
+            self.assertIn("khong tra ve hinh anh", snap["error"])
+            self.assertIsNone(snap["frame"])
+            self.assertEqual(cap_empty.read_calls, appmod.CAMERA_MAX_READ_FAILURES)
+            self.assertEqual(len(set(cap_empty.read_threads)), 1)
+            self.assertTrue(cap_empty.released)
+        finally:
+            service.stop()
+
+        calls = {"n": 0}
+
+        def boom(cap):
+            calls["n"] += 1
+            raise OSError("mat ket noi")
+
+        cap_err = FakeCapture(read_fn=boom)
+        service2 = appmod.CameraCaptureService(capture_factory=lambda source: cap_err)
+        try:
+            self.assertTrue(service2.start("http://192.168.1.9:8080/video", "Link DT (Wi-Fi)"))
+            self.assertTrue(self._wait_until(lambda: service2.snapshot()["state"] == "error"))
+            snap = service2.snapshot()
+            self.assertIn("Loi doc camera", snap["error"])
+            self.assertIn("mat ket noi", snap["error"])
+            self.assertEqual(calls["n"], 1)  # loi doc -> dung ngay, khong spin
+            self.assertTrue(cap_err.released)
+        finally:
+            service2.stop()
+
+    def test_camera_service_open_failure_sets_error_message(self):
+        cap_closed = FakeCapture(opened=False)
+        service = appmod.CameraCaptureService(capture_factory=lambda source: cap_closed)
+        try:
+            self.assertTrue(service.start(1, "Cam 1 (USB / DT)"))
+            self.assertTrue(self._wait_until(lambda: service.snapshot()["state"] == "error"))
+            snap = service.snapshot()
+            self.assertIn("Khong mo duoc Cam 1 (USB / DT)", snap["error"])
+            self.assertIsNone(snap["frame"])
+            self.assertTrue(cap_closed.released)
+        finally:
+            service.stop()
+
+        def bad_factory(source):
+            raise RuntimeError("backend hong")
+
+        service2 = appmod.CameraCaptureService(capture_factory=bad_factory)
+        try:
+            self.assertTrue(service2.start(0, "Cam 0 (Laptop)"))
+            self.assertTrue(self._wait_until(lambda: service2.snapshot()["state"] == "error"))
+            snap = service2.snapshot()
+            self.assertIn("Khong mo duoc Cam 0 (Laptop)", snap["error"])
+            self.assertIn("backend hong", snap["error"])
+        finally:
+            service2.stop()
+
+    def test_camera_service_url_timeout_params_and_fallback(self):
+        sentinel = object()
+        factory = mock.Mock(return_value=sentinel)
+        with mock.patch.object(appmod.cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC", 13, create=True), \
+                mock.patch.object(appmod.cv2, "CAP_PROP_READ_TIMEOUT_MSEC", 14, create=True), \
+                mock.patch.object(appmod.cv2, "CAP_FFMPEG", 1900, create=True):
+            service = appmod.CameraCaptureService(
+                capture_factory=factory, open_timeout_ms=5000, read_timeout_ms=2000
+            )
+            cap = service._open_capture("http://192.168.1.50:8080/video")
+            self.assertIs(cap, sentinel)
+            factory.assert_called_once_with("http://192.168.1.50:8080/video", 1900, [13, 5000, 14, 2000])
+            factory.reset_mock()
+            service._open_capture(0)  # nguon local -> mo thuong
+            factory.assert_called_once_with(0)
+            # backend khong nhan params -> thu (url, params) roi fallback (url)
+            f2 = mock.Mock(side_effect=[TypeError("no params"), sentinel])
+            s2 = appmod.CameraCaptureService(capture_factory=f2, open_timeout_ms=5000, read_timeout_ms=2000)
+            self.assertIs(s2._open_capture("rtsp://cam/stream"), sentinel)
+            self.assertEqual(f2.call_args_list[0], mock.call("rtsp://cam/stream", 1900, [13, 5000, 14, 2000]))
+            self.assertEqual(f2.call_args_list[1], mock.call("rtsp://cam/stream", [13, 5000, 14, 2000]))
+            f3 = mock.Mock(side_effect=[TypeError("a"), TypeError("b"), sentinel])
+            s3 = appmod.CameraCaptureService(capture_factory=f3, open_timeout_ms=5000, read_timeout_ms=2000)
+            self.assertIs(s3._open_capture("http://cam/video"), sentinel)
+            self.assertEqual(f3.call_args_list[-1], mock.call("http://cam/video"))
+
+    @unittest.skipUnless(appmod.np is not None, "can numpy cho frame gia")
+    def test_camera_service_supersede_ignores_stale_frames(self):
+        np = appmod.np
+        gate_a = threading.Event()
+        entered_a = threading.Event()
+
+        def read_a(cap):
+            entered_a.set()
+            gate_a.wait(3.0)
+            return True, np.full((4, 4, 3), 9, dtype=np.uint8)  # frame cu, den muon
+
+        cap_a = FakeCapture(read_fn=read_a)
+        cap_b = FakeCapture(read_fn=lambda cap: (time.sleep(0.005), (True, np.full((4, 4, 3), 200, dtype=np.uint8)))[1])
+        caps = [cap_a, cap_b]
+        lock = threading.Lock()
+
+        def factory(source):
+            with lock:
+                return caps.pop(0)
+
+        service = appmod.CameraCaptureService(capture_factory=factory)
+        try:
+            self.assertTrue(service.start(0, "Cam 0 (Laptop)"))
+            self.assertTrue(entered_a.wait(2.0))
+            self.assertTrue(service.start(1, "Cam 1 (USB / DT)"))  # supersede khi worker cu dang block
+            self.assertTrue(self._wait_until(
+                lambda: service.snapshot()["generation"] == 2 and service.snapshot()["frame_seq"] >= 2
+            ))
+            gate_a.set()  # frame cu den muon
+            self.assertTrue(self._wait_until(lambda: cap_a.released))
+            snap = service.snapshot()
+            self.assertEqual(snap["state"], "streaming")
+            self.assertEqual(snap["mode"], "Cam 1 (USB / DT)")
+            self.assertEqual(int(snap["frame"][0, 0, 0]), 200)  # khong bi frame cu ghi de
+            self.assertEqual(snap["generation"], 2)
+        finally:
+            gate_a.set()
+            service.stop()
+
+    def test_camera_service_bounded_start_refuses_third_blocked_worker(self):
+        gates = [threading.Event(), threading.Event()]
+        entered = [threading.Event(), threading.Event()]
+        made = []
+        make_lock = threading.Lock()
+
+        def factory(source):
+            with make_lock:
+                idx = len(made)
+                if idx >= 2:
+                    raise AssertionError("khong duoc tao worker thu 3")
+
+                def read_fn(cap, i=idx):
+                    entered[i].set()
+                    gates[i].wait(3.0)
+                    return False, None
+
+                cap = FakeCapture(read_fn=read_fn)
+                made.append(cap)
+                return cap
+
+        service = appmod.CameraCaptureService(capture_factory=factory)
+        try:
+            self.assertTrue(service.start(0, "Cam 0 (Laptop)"))
+            self.assertTrue(entered[0].wait(2.0))
+            self.assertTrue(service.start(1, "Cam 1 (USB / DT)"))  # 1 worker cu dang block -> van cho phep
+            self.assertTrue(entered[1].wait(2.0))
+            self.assertFalse(service.start(2, "Cam 2 (USB / DT)"))  # da 2 worker -> tu choi
+            snap = service.snapshot()
+            self.assertEqual(snap["state"], "stopping")
+            self.assertIn("chua dong xong", snap["error"])
+            self.assertEqual(len(made), 2)
+        finally:
+            for g in gates:
+                g.set()
+            service.stop()
+
+    @unittest.skipUnless(appmod.np is not None, "can numpy cho frame gia")
+    def test_update_live_frame_never_reads_capture_and_reschedules_when_worker_blocked(self):
+        np = appmod.np
+        entered = threading.Event()
+        gate = threading.Event()
+
+        def read_fn(cap):
+            entered.set()
+            gate.wait(3.0)
+            return True, np.zeros((4, 4, 3), dtype=np.uint8)
+
+        cap = FakeCapture(read_fn=read_fn)
+        service = appmod.CameraCaptureService(capture_factory=lambda source: cap)
+        app = self.make_app()
+        app.camera_service = service
+        app.root = mock.Mock()
+        app.live_canvas = mock.Mock()
+        app.btn_camera = mock.Mock()
+        app.detection_service = None
+        app.tk_live_img = None
+        main_ident = threading.current_thread().ident
+        try:
+            self.assertTrue(service.start(0, "Cam 0 (Laptop)"))
+            self.assertTrue(entered.wait(2.0))  # worker dang block trong capture.read
+            t0 = time.time()
+            app._update_live_frame()
+            self.assertLess(time.time() - t0, 0.2)  # UI khong bi block theo capture.read
+            self.assertEqual(cap.read_calls, 1)  # khong doc them tu Tk thread
+            self.assertNotIn(main_ident, cap.read_threads)
+            app.root.after.assert_called_with(30, app._update_live_frame)
+            # stop_camera tra ve ngay, xoa current_frame, van schedule tick
+            app.current_frame = FakeFrame()
+            t0 = time.time()
+            app.stop_camera()
+            self.assertLess(time.time() - t0, 0.2)
+            self.assertIsNone(app.current_frame)
+            self.assertEqual(app.status_var.get(), "Da tat camera.")
+            app.root.after.reset_mock()
+            app._update_live_frame()
+            self.assertLess(cap.read_calls, 2)
+            app.root.after.assert_called_with(30, app._update_live_frame)
+        finally:
+            gate.set()
+            service.stop()
+        self.assertTrue(self._wait_until(lambda: service.snapshot()["state"] == "stopped"))
+        self.assertIsNone(service.snapshot()["frame"])  # frame cu khong duoc dung lai
+
+    @unittest.skipUnless(appmod.np is not None, "can numpy cho frame gia")
+    def test_update_live_frame_streaming_and_error_ui(self):
+        np = appmod.np
+        frame = np.full((16, 20, 3), 123, dtype=np.uint8)
+        snap = {
+            "state": "streaming", "frame": frame.copy(), "mode": "Cam 0 (Laptop)", "error": "",
+            "frame_seq": 1, "generation": 1, "active": True,
+        }
+        app = self.make_app()
+        app.camera_service = types.SimpleNamespace(snapshot=lambda: snap)
+        app.root = mock.Mock()
+        app.live_canvas = mock.Mock()
+        app.btn_camera = mock.Mock()
+        app.detection_service = None
+        app.tk_live_img = None
+        with mock.patch.object(app, "_render_cv_image") as render:
+            app._update_live_frame()
+        render.assert_called_once()
+        self.assertIsNotNone(app.current_frame)
+        self.assertEqual(int(app.current_frame[0, 0, 0]), 123)
+        self.assertIn("Dang hoat dong voi Cam 0 (Laptop)", app.status_var.get())
+        self.assertTrue(any(c.kwargs.get("text") == "Tat cam" for c in app.btn_camera.configure.call_args_list))
+        app.root.after.assert_called_with(30, app._update_live_frame)
+
+        # Loi camera chi bao 1 lan (khong lap configure/status moi tick)
+        snap2 = {
+            "state": "error", "frame": None, "mode": "Link DT (Wi-Fi)",
+            "error": "Khong mo duoc Link DT (Wi-Fi). Kiem tra lai day cam.", "frame_seq": 1,
+            "generation": 1, "active": False,
+        }
+        app.camera_service = types.SimpleNamespace(snapshot=lambda: snap2)
+        app.current_frame = FakeFrame()
+        app.live_canvas.configure.reset_mock()
+        app.btn_camera.reset_mock()
+        app._update_live_frame()
+        first_status = app.status_var.get()
+        calls_after_first = app.live_canvas.configure.call_count
+        self.assertIn("Khong mo duoc Link DT (Wi-Fi)", first_status)
+        self.assertIsNone(app.current_frame)
+        self.assertTrue(any(c.kwargs.get("text") == "Bat cam" for c in app.btn_camera.configure.call_args_list))
+        app._update_live_frame()
+        self.assertEqual(app.live_canvas.configure.call_count, calls_after_first)
+        self.assertEqual(app.status_var.get(), first_status)
+
+    def test_start_camera_validates_wifi_url_and_uses_service(self):
+        app = self.make_app()
+        app.live_canvas = mock.Mock()
+        app.btn_camera = mock.Mock()
+        app.current_frame = FakeFrame()
+        app.tk_live_img = "old"
+        app.cam_mode_var = types.SimpleNamespace(get=lambda: "Link DT (Wi-Fi)")
+        app.wifi_url_var = types.SimpleNamespace(get=lambda: "http://192.168.1.x:8080/video")
+        app.camera_service = mock.Mock()
+        app.camera_service.start.return_value = True
+        self.assertFalse(app.start_camera())
+        app.camera_service.start.assert_not_called()
+        self.assertIn("Hay nhap dung dia chi", app.status_var.get())
+        self.assertIsNone(app.current_frame)
+        app.wifi_url_var = types.SimpleNamespace(get=lambda: "http://192.168.1.50:8080/video")
+        self.assertTrue(app.start_camera())
+        app.camera_service.start.assert_called_once_with("http://192.168.1.50:8080/video", "Link DT (Wi-Fi)")
+        self.assertTrue(any(c.kwargs.get("text") == "Tat cam" for c in app.btn_camera.configure.call_args_list))
+        self.assertIn("Dang mo camera: Link DT (Wi-Fi)...", app.status_var.get())
+        # start bi tu choi (da 2 worker cu chua dong xong) -> button ve Bat cam, status thong bao
+        app.btn_camera.reset_mock()
+        app.camera_service.start.return_value = False
+        self.assertFalse(app.start_camera())
+        self.assertTrue(any(c.kwargs.get("text") == "Bat cam" for c in app.btn_camera.configure.call_args_list))
+        self.assertIn("chua dong xong", app.status_var.get())
+        # _toggle_camera: streaming -> stop, stopped -> start
+        app.start_camera = mock.Mock()
+        app.stop_camera = mock.Mock()
+        app.camera_service.snapshot.return_value = {"state": "streaming"}
+        app._toggle_camera()
+        app.stop_camera.assert_called_once()
+        app.camera_service.snapshot.return_value = {"state": "stopped"}
+        app._toggle_camera()
+        app.start_camera.assert_called_once()
+
+    def test_on_close_requests_camera_stop_without_blocking(self):
+        app = self.make_app()
+        app.root = mock.Mock()
+        app.camera_service = mock.Mock()
+        app.detection_service = None
+        app._disconnect_serial = mock.Mock()
+        app.current_frame = FakeFrame()
+        app.on_close()
+        app.camera_service.stop.assert_called_once()
+        app.root.destroy.assert_called_once()
+        self.assertIsNone(app.current_frame)
+        self.assertTrue(app.closing)
+
+    def test_camera_service_used_and_no_direct_capture_calls_on_tk_thread(self):
+        source = APP_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        classes = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)}
+        self.assertIn("CameraCaptureService", classes)
+        svc_methods = {
+            n.name: n for n in classes["CameraCaptureService"].body if isinstance(n, ast.FunctionDef)
+        }
+        for name in ("start", "stop", "snapshot", "_open_capture", "_worker"):
+            self.assertIn(name, svc_methods)
+        app_methods = {
+            n.name: n for n in classes["ParkingWebcamApp"].body if isinstance(n, ast.FunctionDef)
+        }
+
+        def code_segment(node):
+            body = node.body
+            if (body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant)
+                    and isinstance(body[0].value.value, str)):
+                body = body[1:]
+            return "\n".join(ast.get_source_segment(source, st) or "" for st in body)
+
+        for fn in ("_update_live_frame", "start_camera", "stop_camera", "_toggle_camera"):
+            self.assertIn(fn, app_methods)
+            seg = code_segment(app_methods[fn])
+            self.assertNotIn(".read(", seg, fn)
+            self.assertNotIn(".release(", seg, fn)
+            self.assertNotIn("VideoCapture", seg, fn)
+        self.assertNotIn("self.cap", source)
+        self.assertNotIn("cam_running", source)
+        # Worker camera khong goi Tk API
+        worker_seg = code_segment(svc_methods["_worker"])
+        for tk_name in ("self.root", "messagebox", "status_var", "tk."):
+            self.assertNotIn(tk_name, worker_seg)
+        # Nut camera dung _toggle_camera va co ca Bat cam / Tat cam
+        toggle_wired = False
+        texts = []
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "Button":
+                for kw in n.keywords:
+                    if kw.arg == "text" and isinstance(kw.value, ast.Constant):
+                        texts.append(kw.value.value)
+                    if (kw.arg == "command" and isinstance(kw.value, ast.Attribute)
+                            and kw.value.attr == "_toggle_camera"):
+                        toggle_wired = True
+        self.assertIn("Bat cam", texts)
+        self.assertTrue(toggle_wired)
+        self.assertIn('"Bat cam"', source)
+        self.assertIn('"Tat cam"', source)
 
     # ---------- Xoa anh dang chon ----------
     def test_delete_entry_cancel_keeps_file_csv_and_state(self):

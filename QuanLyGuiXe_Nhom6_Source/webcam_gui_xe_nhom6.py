@@ -107,6 +107,18 @@ DETECTION_COLORS = {
 ENTRY_INFO_DEFAULT = "Ma the: -  |  Loai: -  |  Phuong tien: -  |  Gio vao: -"
 EXIT_INFO_DEFAULT = "Ma the: -  |  Loai: -  |  Phuong tien: -  |  Gio ra: -"
 
+# --- CAMERA (mo + doc frame trong thread nen, khong goi Tk API) ---
+CAMERA_STATE_STOPPED = "stopped"
+CAMERA_STATE_OPENING = "opening"
+CAMERA_STATE_STREAMING = "streaming"
+CAMERA_STATE_ERROR = "error"
+CAMERA_STATE_STOPPING = "stopping"
+CAMERA_OPEN_TIMEOUT_MS = 5000
+CAMERA_READ_TIMEOUT_MS = 2000
+CAMERA_MAX_READ_FAILURES = 10
+CAMERA_READ_BACKOFF_SEC = 0.05
+CAMERA_MAX_WORKERS = 2
+
 # Phan loai the co dinh khop voi code Arduino
 CARD_TYPES = {
     "A7FF5277": "LUOT",
@@ -638,6 +650,205 @@ class DetectionService:
             return []
 
 
+class CameraCaptureService:
+    """Mo camera + doc frame trong thread nen; khong bao gio goi Tk API.
+
+    - start(source, mode): tao phien moi (generation tang) va bao hieu phien cu dung.
+    - snapshot(): ban sao frame moi nhat + trang thai (thread-safe).
+    - stop(): chi bao hieu dung, tra ve ngay (khong join/release tren Tk thread).
+    """
+
+    def __init__(self, capture_factory=None, open_timeout_ms: int = CAMERA_OPEN_TIMEOUT_MS,
+                 read_timeout_ms: int = CAMERA_READ_TIMEOUT_MS):
+        self._capture_factory = capture_factory
+        self._open_timeout_ms = int(open_timeout_ms)
+        self._read_timeout_ms = int(read_timeout_ms)
+        self._lock = threading.Lock()
+        self._state = CAMERA_STATE_STOPPED
+        self._error = ""
+        self._mode = ""
+        self._frame = None
+        self._frame_seq = 0
+        self._generation = 0
+        self._workers = []  # [(generation, thread, stop_event)]
+
+    def _prune_workers_locked(self):
+        self._workers = [w for w in self._workers if w[1].is_alive()]
+
+    def _any_alive_locked(self) -> bool:
+        return any(w[1].is_alive() for w in self._workers)
+
+    def _others_alive_locked(self) -> bool:
+        current = threading.current_thread()
+        return any(w[1].is_alive() and w[1] is not current for w in self._workers)
+
+    def start(self, source, mode: str = "") -> bool:
+        """Mo phien camera moi. Tra ve False neu da co 2 worker cu chua dong xong."""
+        with self._lock:
+            self._prune_workers_locked()
+            alive = list(self._workers)
+            for _gen, _th, ev in alive:
+                ev.set()  # bao hieu moi phien cu dung
+            if len(alive) >= CAMERA_MAX_WORKERS:
+                self._state = CAMERA_STATE_STOPPING
+                self._error = "Camera truoc chua dong xong - vui long thu lai sau vai giay."
+                self._frame = None
+                return False
+            self._generation += 1
+            gen = self._generation
+            ev = threading.Event()
+            self._state = CAMERA_STATE_OPENING
+            self._error = ""
+            self._mode = mode or str(source)
+            self._frame = None
+            thread = threading.Thread(
+                target=self._worker, args=(gen, source, mode, ev),
+                name=f"camera-worker-{gen}", daemon=True,
+            )
+            self._workers.append((gen, thread, ev))
+            thread.start()
+            return True
+
+    def stop(self) -> bool:
+        """Bao hieu dung camera; khong cho thread/doc/release tren Tk thread."""
+        with self._lock:
+            self._prune_workers_locked()
+            alive = list(self._workers)
+            for _gen, _th, ev in alive:
+                ev.set()
+            self._generation += 1  # vo hieu hoa moi frame den muon tu phien cu
+            self._frame = None
+            self._error = ""
+            self._state = CAMERA_STATE_STOPPING if alive else CAMERA_STATE_STOPPED
+            return True
+
+    def snapshot(self):
+        """Tra ve ban sao du lieu an toan cho Tk thread: state/error/mode/frame/frame_seq/generation/active."""
+        with self._lock:
+            self._prune_workers_locked()
+            if self._state == CAMERA_STATE_STOPPING and not self._any_alive_locked():
+                self._state = CAMERA_STATE_STOPPED
+            frame = None
+            if self._frame is not None:
+                frame = self._frame.copy() if hasattr(self._frame, "copy") else self._frame
+            return {
+                "state": self._state,
+                "error": self._error,
+                "mode": self._mode,
+                "frame": frame,
+                "frame_seq": self._frame_seq,
+                "generation": self._generation,
+                "active": self._any_alive_locked(),
+            }
+
+    def _open_capture(self, source):
+        """Mo VideoCapture; voi URL thu dat timeout FFmpeg (open/read) neu backend ho tro, fallback mo thuong."""
+        factory = self._capture_factory or cv2.VideoCapture
+        is_url = isinstance(source, str) and ("://" in source)
+        if not is_url:
+            return factory(source)
+        cap_open = getattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC", None)
+        cap_read = getattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC", None)
+        if cap_open is not None and cap_read is not None:
+            params = [cap_open, self._open_timeout_ms, cap_read, self._read_timeout_ms]
+            candidates = []
+            cap_ffmpeg = getattr(cv2, "CAP_FFMPEG", None)
+            if cap_ffmpeg is not None:
+                candidates.append((source, cap_ffmpeg, params))
+            candidates.append((source, params))
+            for args in candidates:
+                try:
+                    return factory(*args)
+                except TypeError:
+                    continue
+                except Exception:
+                    break
+        return factory(source)
+
+    @staticmethod
+    def _is_opened(capture) -> bool:
+        try:
+            return bool(capture.isOpened())
+        except Exception:
+            return False
+
+    def _finish_worker(self, gen: int, failure: str, stop_evt: threading.Event):
+        with self._lock:
+            if gen == self._generation:
+                if failure and not stop_evt.is_set():
+                    self._state = CAMERA_STATE_ERROR
+                    self._error = failure
+                    self._frame = None
+                elif self._state != CAMERA_STATE_ERROR:
+                    self._state = CAMERA_STATE_STOPPED
+            elif self._state == CAMERA_STATE_STOPPING and not self._others_alive_locked():
+                self._state = CAMERA_STATE_STOPPED
+
+    def _worker(self, gen: int, source, mode: str, stop_evt: threading.Event):
+        capture = None
+        failure = ""
+        label = mode or str(source)
+        try:
+            try:
+                capture = self._open_capture(source)
+            except Exception as exc:
+                failure = f"Khong mo duoc {label}: {exc}"
+            if capture is None or not self._is_opened(capture):
+                if not failure:
+                    failure = (
+                        f"Khong mo duoc {label}. Kiem tra lai day cam / app Iriun / DroidCam / link Wi-Fi."
+                    )
+                return
+            with self._lock:
+                if gen != self._generation or stop_evt.is_set():
+                    return
+                self._state = CAMERA_STATE_STREAMING
+                self._error = ""
+            failures = 0
+            while not stop_evt.is_set():
+                with self._lock:
+                    if gen != self._generation:
+                        break
+                try:
+                    ret, frame = capture.read()
+                except Exception as exc:
+                    if not stop_evt.is_set():
+                        failure = f"Loi doc camera ({label}): {exc}"
+                    break
+                if stop_evt.is_set():
+                    break
+                with self._lock:
+                    if gen != self._generation:
+                        break
+                if not ret or frame is None:
+                    failures += 1
+                    if failures >= CAMERA_MAX_READ_FAILURES:
+                        failure = (
+                            f"Camera khong tra ve hinh anh ({label}) - mat ket noi hoac nguon da dung."
+                        )
+                        break
+                    stop_evt.wait(CAMERA_READ_BACKOFF_SEC)  # tranh busy-spin khi nguon tra ve rong
+                    continue
+                failures = 0
+                with self._lock:
+                    if gen == self._generation and not stop_evt.is_set():
+                        self._frame = frame.copy() if hasattr(frame, "copy") else frame
+                        self._frame_seq += 1
+                        self._state = CAMERA_STATE_STREAMING
+                    else:
+                        break
+        except Exception as exc:
+            if not stop_evt.is_set():
+                failure = f"Loi camera ({label}): {type(exc).__name__}: {exc}"
+        finally:
+            if capture is not None:
+                try:
+                    capture.release()
+                except Exception:
+                    pass
+            self._finish_worker(gen, failure, stop_evt)
+
+
 class ParkingWebcamApp:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -650,8 +861,9 @@ class ParkingWebcamApp:
         ensure_storage()
 
         # Trang thai Camera & Serial
-        self.cap = None
-        self.cam_running = False
+        self.camera_service = CameraCaptureService()
+        self._cam_ui_state = None
+        self._cam_ui_error = ""
         self.current_frame = None
         self.frame_lock = threading.Lock()
         self.serial_conn = None
@@ -749,10 +961,11 @@ class ParkingWebcamApp:
         self.wifi_entry.configure(state=tk.DISABLED)
         self.wifi_entry.pack(side=tk.LEFT, padx=(0, 4))
 
-        tk.Button(
-            top, text="Bat cam", command=self.start_camera, bg="#059669", fg="white",
+        self.btn_camera = tk.Button(
+            top, text="Bat cam", command=self._toggle_camera, bg="#059669", fg="white",
             font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=10, cursor="hand2"
-        ).pack(side=tk.LEFT, padx=(0, 12))
+        )
+        self.btn_camera.pack(side=tk.LEFT, padx=(0, 12))
 
         # Ben phai thanh tren cung: Nut Test + So xe
         self.slot_label = tk.Label(
@@ -939,15 +1152,44 @@ class ParkingWebcamApp:
         else:
             self.wifi_entry.configure(state=tk.DISABLED)
 
-    def start_camera(self):
-        self.stop_camera()
+    def _set_camera_button(self, running: bool):
+        btn = getattr(self, "btn_camera", None)
+        if btn is None:
+            return
+        try:
+            if running:
+                btn.configure(text="Tat cam", bg="#DC2626")
+            else:
+                btn.configure(text="Bat cam", bg="#059669")
+        except Exception:
+            pass
+
+    def _toggle_camera(self):
+        service = getattr(self, "camera_service", None)
+        state = CAMERA_STATE_STOPPED
+        if service is not None:
+            try:
+                state = service.snapshot().get("state", CAMERA_STATE_STOPPED)
+            except Exception:
+                state = CAMERA_STATE_STOPPED
+        if state in (CAMERA_STATE_OPENING, CAMERA_STATE_STREAMING):
+            self.stop_camera()
+        else:
+            self.start_camera()
+
+    def start_camera(self) -> bool:
+        """Yeu cau mo camera o thread nen (khong goi VideoCapture/read tren Tk thread)."""
+        with self.frame_lock:
+            self.current_frame = None
+        self.tk_live_img = None
         mode = self.cam_mode_var.get()
         if mode == "Link DT (Wi-Fi)":
             source = self.wifi_url_var.get().strip()
             if not source or "192.168.1.x" in source:
                 self.status_var.set("Hay nhap dung dia chi video tu app IP Webcam tren dien thoai.")
                 self.live_canvas.configure(image="", text="Nhap link IP Webcam roi bam Bat cam")
-                return
+                self._set_camera_button(running=False)
+                return False
         elif mode == "Cam 1 (USB / DT)":
             source = 1
         elif mode == "Cam 2 (USB / DT)":
@@ -955,33 +1197,110 @@ class ParkingWebcamApp:
         else:
             source = 0
 
+        self.live_canvas.configure(image="", text=f"Dang mo camera: {mode}...")
         self.status_var.set(f"Dang mo camera: {mode}...")
-        self.cap = cv2.VideoCapture(source)
-        if not self.cap.isOpened():
-            self.cap.release()
-            self.cap = None
-            self.cam_running = False
+        accepted = False
+        service = getattr(self, "camera_service", None)
+        if service is not None:
+            try:
+                accepted = bool(service.start(source, mode))
+            except Exception as exc:
+                self.status_var.set(f"Loi: Khong mo duoc camera: {exc}")
+                accepted = False
+        if not accepted:
+            self._set_camera_button(running=False)
             self.live_canvas.configure(
-                image="", text=f"Khong mo duoc {mode}.\nKiem tra lai day cam / app Iriun / DroidCam / link Wi-Fi."
+                image="",
+                text="Camera truoc chua dong xong.\nVui long doi vai giay roi bam Bat cam lai.",
             )
-            self.status_var.set(f"Loi: Khong mo duoc {mode}.")
-            return
-
-        self.cam_running = True
-        self.status_var.set(f"Dang hoat dong voi {mode}.")
+            self.status_var.set("Camera truoc chua dong xong - vui long thu lai sau vai giay.")
+            return False
+        self._set_camera_button(running=True)
+        self._cam_ui_state = CAMERA_STATE_OPENING
+        return True
 
     def stop_camera(self):
-        self.cam_running = False
-        if self.cap is not None:
-            self.cap.release()
-            self.cap = None
+        """Yeu cau dung camera (tra ve ngay; worker tu release capture cua no)."""
+        service = getattr(self, "camera_service", None)
+        if service is not None:
+            try:
+                service.stop()
+            except Exception:
+                pass
+        with self.frame_lock:
+            self.current_frame = None
+        self.tk_live_img = None
+        try:
+            self.live_canvas.configure(image="", text="Camera da tat.\nBam Bat cam de mo lai.")
+        except Exception:
+            pass
+        self._set_camera_button(running=False)
+        self.status_var.set("Da tat camera.")
+
+    def _update_camera_state_ui(self, snap):
+        """Cap nhat UI theo trang thai camera (moi chuyen trang thai chi bao 1 lan)."""
+        state = snap.get("state") or CAMERA_STATE_STOPPED
+        error = snap.get("error") or ""
+        mode = snap.get("mode") or ""
+        last = getattr(self, "_cam_ui_state", None)
+        if state == CAMERA_STATE_STREAMING:
+            self._set_camera_button(running=True)
+            return
+        if state == CAMERA_STATE_OPENING:
+            if last != CAMERA_STATE_OPENING:
+                self._set_camera_button(running=True)
+                text = f"Dang mo camera: {mode}..." if mode else "Dang mo camera..."
+                self.live_canvas.configure(image="", text=text)
+                self.status_var.set(text)
+                with self.frame_lock:
+                    self.current_frame = None
+                self.tk_live_img = None
+                self._cam_ui_state = CAMERA_STATE_OPENING
+            return
+        if state == CAMERA_STATE_ERROR:
+            if last != CAMERA_STATE_ERROR or getattr(self, "_cam_ui_error", "") != error:
+                msg = error or "Khong mo duoc camera."
+                self.live_canvas.configure(
+                    image="", text=f"{msg}\nKiem tra lai day cam / app Iriun / DroidCam / link Wi-Fi."
+                )
+                self.status_var.set(
+                    msg if (msg.startswith("Loi") or msg.startswith("Khong")) else f"Loi camera: {msg}"
+                )
+                self._set_camera_button(running=False)
+                with self.frame_lock:
+                    self.current_frame = None
+                self.tk_live_img = None
+                self._cam_ui_error = error
+                self._cam_ui_state = CAMERA_STATE_ERROR
+            return
+        if state == CAMERA_STATE_STOPPING:
+            if last != CAMERA_STATE_STOPPING or (error and getattr(self, "_cam_ui_error", "") != error):
+                self._set_camera_button(running=False)
+                self.status_var.set(error or "Dang tat camera...")
+                self._cam_ui_error = error
+                self._cam_ui_state = CAMERA_STATE_STOPPING
+            return
+        if last != CAMERA_STATE_STOPPED:
+            self._set_camera_button(running=False)
+            self.live_canvas.configure(image="", text="Camera da tat.\nBam Bat cam de mo lai.")
+            self.status_var.set("Da tat camera.")
+            with self.frame_lock:
+                self.current_frame = None
+            self.tk_live_img = None
+            self._cam_ui_state = CAMERA_STATE_STOPPED
 
     def _update_live_frame(self):
         if self.closing:
             return
-        if self.cam_running and self.cap is not None:
-            ret, frame = self.cap.read()
-            if ret:
+        service = getattr(self, "camera_service", None)
+        if service is not None:
+            try:
+                snap = service.snapshot()
+            except Exception:
+                snap = {"state": CAMERA_STATE_STOPPED, "frame": None, "error": "", "mode": ""}
+            state = snap.get("state")
+            frame = snap.get("frame")
+            if state == CAMERA_STATE_STREAMING and frame is not None:
                 now_str = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
                 # Ve dong thoi gian nho o goc tren trai khung anh
                 cv2.putText(
@@ -994,17 +1313,25 @@ class ParkingWebcamApp:
                     self.current_frame = frame.copy()
 
                 view_frame = frame
-                service = getattr(self, "detection_service", None)
-                if service is not None:
-                    service.submit_frame(frame)
-                    snap = service.snapshot()
-                    dets = snap.get("detections") or []
+                detector = getattr(self, "detection_service", None)
+                if detector is not None:
+                    detector.submit_frame(frame)
+                    det_snap = detector.snapshot()
+                    dets = det_snap.get("detections") or []
                     cur_shape = _frame_shape(frame)
-                    res_shape = snap.get("shape")
+                    res_shape = det_snap.get("shape")
                     if dets and (res_shape is None or cur_shape is None or tuple(res_shape) == cur_shape):
                         view_frame = draw_detections(frame.copy(), dets)
-                    self._update_detection_ui(snap)
+                    self._update_detection_ui(det_snap)
                 self._render_cv_image(view_frame, self.live_canvas, target="live")
+                if getattr(self, "_cam_ui_state", None) != CAMERA_STATE_STREAMING:
+                    self._set_camera_button(running=True)
+                    mode = snap.get("mode") or ""
+                    self.status_var.set(f"Dang hoat dong voi {mode}." if mode else "Camera dang hoat dong.")
+                    self._cam_ui_error = ""
+                    self._cam_ui_state = CAMERA_STATE_STREAMING
+            else:
+                self._update_camera_state_ui(snap)
         if not self.closing:
             self.root.after(30, self._update_live_frame)
 
@@ -1065,11 +1392,26 @@ class ParkingWebcamApp:
             self._update_detection_ui(snapshot)
         model_state = summarize_detection_status(snapshot)
 
-        cam_on = bool(getattr(self, "cam_running", False) and getattr(self, "cap", None) is not None)
-        cam_mode_var = getattr(self, "cam_mode_var", None)
-        cam_mode = cam_mode_var.get() if cam_mode_var is not None else ""
-        if cam_on:
-            cam_state = f"Camera: dang bat ({cam_mode})" if cam_mode else "Camera: dang bat"
+        cam_service = getattr(self, "camera_service", None)
+        cam_snap = None
+        if cam_service is not None:
+            try:
+                cam_snap = cam_service.snapshot()
+            except Exception:
+                cam_snap = None
+        cam_name = (cam_snap or {}).get("state", CAMERA_STATE_STOPPED) if isinstance(cam_snap, dict) else CAMERA_STATE_STOPPED
+        cam_mode = ((cam_snap or {}).get("mode") if isinstance(cam_snap, dict) else "") or ""
+        if not cam_mode:
+            cam_mode_var = getattr(self, "cam_mode_var", None)
+            cam_mode = cam_mode_var.get() if cam_mode_var is not None else ""
+        if cam_name == CAMERA_STATE_STREAMING:
+            cam_state = f"Camera: dang hoat dong ({cam_mode})" if cam_mode else "Camera: dang hoat dong"
+        elif cam_name == CAMERA_STATE_OPENING:
+            cam_state = "Camera: dang mo..."
+        elif cam_name == CAMERA_STATE_STOPPING:
+            cam_state = "Camera: dang tat..."
+        elif cam_name == CAMERA_STATE_ERROR:
+            cam_state = f"Camera: loi ({cam_snap.get('error') or 'khong ro'})"
         else:
             cam_state = "Camera: chua bat"
 
@@ -1604,7 +1946,14 @@ class ParkingWebcamApp:
         if self.closing:
             return
         self.closing = True
-        self.stop_camera()
+        cam_service = getattr(self, "camera_service", None)
+        if cam_service is not None:
+            try:
+                cam_service.stop()  # chi bao hieu dung; khong join/release tren Tk thread
+            except Exception:
+                pass
+        with self.frame_lock:
+            self.current_frame = None
         self._disconnect_serial()
         service = getattr(self, "detection_service", None)
         if service is not None:
