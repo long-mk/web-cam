@@ -6,9 +6,11 @@ import csv
 import os
 import queue
 import re
+import struct
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from datetime import datetime
@@ -27,6 +29,9 @@ fake_cv2.COLOR_BGR2RGB = 4
 fake_cv2.FONT_HERSHEY_SIMPLEX = 0
 fake_cv2.LINE_AA = 16
 fake_cv2.putText = lambda *args, **kwargs: None
+fake_cv2.rectangle = lambda *args, **kwargs: None
+fake_cv2.resize = lambda frame, size, **kwargs: frame
+fake_cv2.INTER_LINEAR = 1
 fake_cv2.VideoCapture = lambda source: None
 sys.modules["cv2"] = fake_cv2
 
@@ -142,6 +147,9 @@ class WebcamAppTests(unittest.TestCase):
         app._show_entry_record = lambda: None
         app._show_exit_record = lambda: None
         app._update_slot_label = lambda: None
+        app.detection_service = None
+        app.detect_summary_var = FakeStatusVar()
+        app.detection_enabled_var = types.SimpleNamespace(get=lambda: True)
         return app
 
     # ---------- Compile / AST ----------
@@ -391,6 +399,510 @@ class WebcamAppTests(unittest.TestCase):
         app._process_event_queue()
         root.after.assert_not_called()
         app.cap.read.assert_not_called()
+
+    # ---------- Nhan dien phuong tien (YOLOX-s COCO) ----------
+    def test_coco_vehicle_mapping_and_threshold_clamp(self):
+        self.assertEqual(
+            appmod.COCO_VEHICLE_CLASSES,
+            {2: "car", 3: "motorcycle", 5: "bus", 7: "truck"},
+        )
+        for class_id in (0, 1, 4, 6, 8, 80):
+            self.assertNotIn(class_id, appmod.COCO_VEHICLE_CLASSES)
+        self.assertEqual(appmod.DETECTION_CONF_DEFAULT, 0.20)
+        self.assertEqual(appmod.DETECTION_CONF_MIN, 0.10)
+        self.assertEqual(appmod.DETECTION_CONF_MAX, 0.70)
+        self.assertEqual(appmod.clamp_detection_threshold(0.01), 0.10)
+        self.assertEqual(appmod.clamp_detection_threshold(0.99), 0.70)
+        self.assertEqual(appmod.clamp_detection_threshold(0.35), 0.35)
+        self.assertEqual(appmod.clamp_detection_threshold("bad"), 0.20)
+        service = appmod.DetectionService(model_path="unused", threshold=5)
+        self.assertEqual(service.threshold, 0.70)
+        service.set_threshold(0.01)
+        self.assertEqual(service.threshold, 0.10)
+        service.set_enabled(False)
+        self.assertFalse(service.enabled)
+
+    def test_resolve_model_path_source_and_frozen(self):
+        expected = os.path.join(
+            str(APP_PATH.parent), "models", "object_detection_yolox_2022nov.onnx"
+        )
+        self.assertEqual(appmod.resolve_model_path(), expected)
+        meipass = os.path.join(self.tmp.name, "_MEI123")
+        with mock.patch.object(appmod.sys, "frozen", True, create=True), \
+                mock.patch.object(appmod.sys, "_MEIPASS", meipass, create=True):
+            self.assertEqual(
+                appmod.resolve_model_path(),
+                os.path.join(meipass, "models", "object_detection_yolox_2022nov.onnx"),
+            )
+
+    @unittest.skipUnless(appmod.np is not None, "can numpy de kiem tra giai ma output")
+    def test_decode_yolox_output_filters_vehicle_classes_and_nms(self):
+        np = appmod.np
+        raw = np.zeros((1, 8400, 85), dtype=np.float32)
+
+        # Anchor (grid x=40, y=40, stride 8) -> tam (320, 320), box 100x80, car 0.9*0.9
+        idx_car = 40 * 80 + 40
+        raw[0, idx_car, 0:2] = 320.0 / 8 - 40
+        raw[0, idx_car, 2] = np.log(100.0 / 8)
+        raw[0, idx_car, 3] = np.log(80.0 / 8)
+        raw[0, idx_car, 4] = 0.9
+        raw[0, idx_car, 5 + 2] = 0.9
+
+        # Anchor ke ben lech 8px, cung lop car -> bi NMS loai
+        idx_dup = 40 * 80 + 41
+        raw[0, idx_dup, 0] = 320.0 / 8 - 41
+        raw[0, idx_dup, 1] = 320.0 / 8 - 40
+        raw[0, idx_dup, 2] = np.log(100.0 / 8)
+        raw[0, idx_dup, 3] = np.log(80.0 / 8)
+        raw[0, idx_dup, 4] = 0.8
+        raw[0, idx_dup, 5 + 2] = 0.8
+
+        # Vat the la nguoi (class 0) diem cao -> khong phai phuong tien, bi bo
+        idx_person = 100
+        raw[0, idx_person, 0:2] = 0.0
+        raw[0, idx_person, 2] = np.log(50.0 / 8)
+        raw[0, idx_person, 3] = np.log(50.0 / 8)
+        raw[0, idx_person, 4] = 0.99
+        raw[0, idx_person, 5 + 0] = 0.99
+
+        # Truck diem thap (0.6*0.5=0.30)
+        idx_truck = 500
+        raw[0, idx_truck, 0:2] = [500.0 / 8 - 20, 400.0 / 8 - 6]
+        raw[0, idx_truck, 2:4] = np.log(64.0 / 8)
+        raw[0, idx_truck, 4] = 0.6
+        raw[0, idx_truck, 5 + 7] = 0.5
+
+        dets = appmod.decode_yolox_output(raw, 0.20, 0.45, 640, (1280, 960), ratio=0.5)
+        self.assertEqual([d["label"] for d in dets], ["car", "truck"])
+        car, truck = dets
+        self.assertEqual(car["class_id"], 2)
+        self.assertAlmostEqual(car["score"], 0.81, places=2)
+        self.assertEqual(car["box"], (540, 560, 200, 160))
+        self.assertEqual(truck["class_id"], 7)
+        self.assertAlmostEqual(truck["score"], 0.30, places=2)
+        self.assertEqual(truck["box"], (936, 736, 128, 128))
+
+        # Nguong cao hon -> loai truck (0.30)
+        only_car = appmod.decode_yolox_output(raw, 0.50, 0.45, 640, (1280, 960), ratio=0.5)
+        self.assertEqual([d["label"] for d in only_car], ["car"])
+
+        # Frame trong / output loi -> list rong, khong exception
+        self.assertEqual(
+            appmod.decode_yolox_output(np.zeros((1, 8400, 85), dtype=np.float32), 0.20), []
+        )
+        self.assertEqual(appmod.decode_yolox_output([1, 2, 3], 0.20), [])
+        self.assertEqual(appmod.decode_yolox_output(None, 0.20), [])
+
+    def test_capture_with_detection_writes_vehicle_columns(self):
+        appmod.ensure_storage()
+        app = self.make_app()
+        detections = [
+            {"class_id": 2, "label": "car", "score": 0.873, "box": (10, 20, 100, 80)},
+            {"class_id": 3, "label": "motorcycle", "score": 0.41, "box": (200, 100, 60, 50)},
+        ]
+
+        class FakeService:
+            enabled = True
+
+            def detect_now(self, frame, threshold=None):
+                return detections
+
+        app.detection_service = FakeService()
+        appmod.cv2.imwrite = write_fake_image
+        with mock.patch.object(appmod, "draw_detections", wraps=appmod.draw_detections) as draw_mock, \
+                mock.patch.object(appmod, "datetime", FakeDatetime):
+            self.assertTrue(app._capture_and_save(True, "A7FF5277", "02/01/2026 03:04:05"))
+        draw_mock.assert_called_once()
+        rec = app.entry_records[0]
+        self.assertEqual(rec["vehicle_type"], "car")
+        self.assertEqual(rec["vehicle_confidence"], "0.87")
+        self.assertEqual(appmod.format_vehicle_info(rec), "car (0.87)")
+        self.assertIn("car (0.87)", app.status_var.get())
+
+        with open(appmod.HISTORY_CSV, "r", newline="", encoding="utf-8-sig") as f:
+            rows = list(csv.reader(f))
+        self.assertEqual(rows[0], appmod.CSV_HEADER)
+        self.assertEqual(len(rows[0]), 7)
+        self.assertEqual(rows[1][5:], ["car", "0.87"])
+
+        # Tat nhan dien -> khong chay detect, cot phuong tien de trong
+        app2 = self.make_app()
+        fake_off = FakeService()
+        fake_off.enabled = False
+        app2.detection_service = fake_off
+        with mock.patch.object(appmod, "datetime", FakeDatetime):
+            self.assertTrue(app2._capture_and_save(False, "6982010E", "02/01/2026 03:04:06"))
+        self.assertEqual(app2.exit_records[0]["vehicle_type"], "")
+        with open(appmod.HISTORY_CSV, "r", newline="", encoding="utf-8-sig") as f:
+            rows = list(csv.reader(f))
+        self.assertEqual(rows[2][5:], ["", ""])
+        raw = Path(appmod.HISTORY_CSV).read_bytes()
+        self.assertEqual(raw.count(BOM), 1)
+
+    def test_capture_survives_detection_failure(self):
+        appmod.ensure_storage()
+        app = self.make_app()
+
+        class BoomService:
+            enabled = True
+
+            def detect_now(self, frame, threshold=None):
+                raise RuntimeError("dnn failed")
+
+        app.detection_service = BoomService()
+        appmod.cv2.imwrite = write_fake_image
+        with mock.patch.object(appmod, "datetime", FakeDatetime):
+            self.assertTrue(app._capture_and_save(True, "A7FF5277", "02/01/2026 03:04:05"))
+        self.assertEqual(app.entry_records[0]["vehicle_type"], "")
+        self.assertTrue(os.path.exists(app.entry_records[0]["path"]))
+        with open(appmod.HISTORY_CSV, "r", newline="", encoding="utf-8-sig") as f:
+            rows = list(csv.reader(f))
+        self.assertEqual(rows[1][5:], ["", ""])
+
+    def test_legacy_csv_migrates_header_and_loads_old_rows(self):
+        csv_dir = os.path.join(self.tmp.name, "legacy")
+        os.makedirs(csv_dir)
+        path = os.path.join(csv_dir, "lich_su_gui_xe.csv")
+        img = os.path.join(csv_dir, "old.jpg")
+        Path(img).write_bytes(b"fake-jpeg")
+        legacy = (
+            BOM
+            + b"event,uid,card_type,timestamp_str,image_path\r\n"
+            + f"ENTRY,A7FF5277,LUOT,01/01/2026 00:00:00,{img}\r\n".encode("utf-8")
+            + f"EXIT,A7FF5277,LUOT,01/01/2026 01:00:00,{img}\r\n".encode("utf-8")
+        )
+        Path(path).write_bytes(legacy)
+
+        self.assertEqual(appmod.ensure_csv_file(path), "repaired")
+        backups = [n for n in os.listdir(csv_dir) if n.startswith("lich_su_gui_xe.csv.bak_")]
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(Path(csv_dir, backups[0]).read_bytes(), legacy)
+        raw = Path(path).read_bytes()
+        self.assertTrue(raw.startswith(BOM))
+        self.assertEqual(raw.count(BOM), 1)
+        with open(path, "r", newline="", encoding="utf-8-sig") as f:
+            rows = list(csv.reader(f))
+        self.assertEqual(rows[0], appmod.CSV_HEADER)
+        self.assertEqual(rows[1][:5], ["ENTRY", "A7FF5277", "LUOT", "01/01/2026 00:00:00", img])
+        self.assertEqual(len(rows), 3)
+
+        appmod.HISTORY_CSV = path
+        app = self.make_app()
+        app.root = mock.Mock()
+        app._load_history()
+        self.assertEqual(len(app.entry_records), 1)
+        self.assertEqual(len(app.exit_records), 1)
+        self.assertEqual(app.entry_records[0]["vehicle_type"], "")
+        self.assertEqual(app.entry_records[0]["vehicle_confidence"], "")
+        self.assertEqual(appmod.format_vehicle_info(app.entry_records[0]), "-")
+
+        # Ghi them sau khi migrate: 7 cot, khong chen BOM, du lieu cu con nguyen
+        appmod.cv2.imwrite = write_fake_image
+        with mock.patch.object(appmod, "datetime", FakeDatetime):
+            self.assertTrue(app._capture_and_save(True, "6982010E", "02/01/2026 03:04:05"))
+        raw2 = Path(path).read_bytes()
+        self.assertTrue(raw2.startswith(BOM))
+        self.assertEqual(raw2.count(BOM), 1)
+        with open(path, "r", newline="", encoding="utf-8-sig") as f:
+            rows = list(csv.reader(f))
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[1][:5], ["ENTRY", "A7FF5277", "LUOT", "01/01/2026 00:00:00", img])
+        self.assertEqual(rows[3][5:], ["", ""])
+
+    def test_detection_service_model_load_failure_is_graceful(self):
+        service = appmod.DetectionService(model_path=os.path.join(self.tmp.name, "missing.onnx"))
+        service.start()
+        self.addCleanup(service.stop)
+        deadline = time.time() + 5
+        while time.time() < deadline and service.snapshot()["load_error"] is None:
+            time.sleep(0.02)
+        snap = service.snapshot()
+        self.assertIsNotNone(snap["load_error"])
+        self.assertFalse(snap["loaded"])
+        self.assertEqual(service.detect_now(FakeFrame()), [])
+        status = appmod.summarize_detection_status(snap)
+        self.assertIn("khong tai duoc mo hinh", status)
+        app = self.make_app()
+        app._update_detection_ui(snap)
+        self.assertEqual(app.detect_summary_var.get(), status)
+
+    def test_detection_service_inference_failure_is_graceful(self):
+        class BoomDetector:
+            def detect(self, frame, conf_threshold=0.2):
+                raise RuntimeError("inference boom")
+
+        class FakeShapeFrame:
+            shape = (480, 640, 3)
+
+            def copy(self):
+                return self
+
+        service = appmod.DetectionService(model_path="unused")
+        service._load_detector = lambda: BoomDetector()
+        service.start()
+        self.addCleanup(service.stop)
+        deadline = time.time() + 5
+        while time.time() < deadline and not service.snapshot()["loaded"]:
+            time.sleep(0.02)
+        self.assertTrue(service.snapshot()["loaded"])
+        service.submit_frame(FakeShapeFrame())
+        deadline = time.time() + 5
+        while time.time() < deadline and service.snapshot()["infer_error"] is None:
+            time.sleep(0.02)
+        snap = service.snapshot()
+        self.assertIn("inference boom", snap["infer_error"] or "")
+        self.assertEqual(snap["detections"], [])
+        self.assertEqual(appmod.summarize_detection_status(snap), "Nhan dien: khong thay xe")
+
+        # detect_now cung khong nem exception
+        bad = appmod.DetectionService(model_path="unused")
+        bad.detector = BoomDetector()
+        self.assertEqual(bad.detect_now(FakeFrame()), [])
+        self.assertIn("inference boom", bad.infer_error)
+
+    def test_summarize_draw_and_format_detections(self):
+        dets = [
+            {"class_id": 2, "label": "car", "score": 0.8, "box": (10, 10, 50, 40)},
+            {"class_id": 2, "label": "car", "score": 0.6, "box": (100, 10, 50, 40)},
+            {"class_id": 3, "label": "motorcycle", "score": 0.5, "box": (200, 10, 30, 30)},
+        ]
+        self.assertEqual(appmod.summarize_detections(dets), "car x2, motorcycle x1")
+        self.assertEqual(appmod.summarize_detections([]), "khong thay xe")
+        self.assertIn("car x1", appmod.summarize_detection_status(
+            {"loaded": True, "enabled": True, "detections": dets[:1]}
+        ))
+        self.assertEqual(appmod.summarize_detection_status({"loaded": True, "enabled": False}), "Nhan dien: tat")
+        self.assertEqual(appmod.summarize_detection_status({"loaded": False}), "Nhan dien: dang tai mo hinh...")
+        self.assertEqual(appmod.summarize_detection_status(None), "Nhan dien: khong kha dung")
+        self.assertEqual(
+            appmod.format_vehicle_info({"vehicle_type": "bus", "vehicle_confidence": "0.9"}),
+            "bus (0.90)",
+        )
+        self.assertEqual(appmod.format_vehicle_info({}), "-")
+        frame = FakeFrame()
+        self.assertIs(appmod.draw_detections(frame, []), frame)
+        self.assertIs(appmod.draw_detections(frame, dets), frame)
+        self.assertIs(appmod.draw_detections(frame, [{"label": "car", "score": "bad", "box": "x"}]), frame)
+
+    # ---------- Lam moi / xem lai lich su anh trong app ----------
+    def _write_history_csv(self, rows):
+        appmod.ensure_storage()
+        with open(appmod.HISTORY_CSV, "w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.writer(f)
+            writer.writerow(appmod.CSV_HEADER)
+            writer.writerows(rows)
+
+    def test_refresh_all_twice_does_not_duplicate_and_rebuilds_state(self):
+        img_dir = os.path.join(self.tmp.name, "imgs")
+        os.makedirs(img_dir)
+        events = [
+            ("ENTRY", "U1"), ("ENTRY", "U2"), ("EXIT", "U1"),
+            ("ENTRY", "U1"), ("EXIT", "U2"), ("ENTRY", "U3"),
+        ]
+        rows = []
+        for i, (ev, uid) in enumerate(events):
+            path = os.path.join(img_dir, f"{i}.jpg")
+            Path(path).write_bytes(b"fake-jpeg")
+            rows.append([
+                ev, uid, "CHUA GAN", f"02/01/2026 03:04:{i:02d}", path,
+                "car" if ev == "ENTRY" else "", "0.80" if ev == "ENTRY" else "",
+            ])
+        self._write_history_csv(rows)
+
+        app = self.make_app()
+        app.root = mock.Mock()
+        app.com_combo = mock.MagicMock()
+        app.com_var = types.SimpleNamespace(get=lambda: "COM3", set=lambda v: None)
+        app.cam_mode_var = types.SimpleNamespace(get=lambda: "Cam 0 (Laptop)")
+        app.detection_service = types.SimpleNamespace(snapshot=lambda: {
+            "loaded": True, "enabled": True, "load_error": None,
+            "detections": [{"class_id": 2, "label": "car", "score": 0.8, "box": (1, 2, 3, 4)}],
+            "shape": None,
+        })
+        app.serial_running = False
+        app.start_camera = mock.Mock()
+        app.stop_camera = mock.Mock()
+        app._connect_serial = mock.Mock()
+        app._disconnect_serial = mock.Mock()
+
+        app.refresh_all()
+        self.assertEqual((len(app.entry_records), len(app.exit_records)), (4, 2))
+        self.assertEqual([r["uid"] for r in app.entry_records], ["U1", "U2", "U1", "U3"])
+        self.assertEqual([r["uid"] for r in app.exit_records], ["U1", "U2"])
+        self.assertEqual(app.entry_idx, 3)
+        self.assertEqual(app.exit_idx, 1)
+        self.assertEqual(app.parked_uids, {"U1", "U3"})
+        self.assertEqual(app.detect_summary_var.get(), "Nhan dien: car x1 (tong 1)")
+        status = app.status_var.get()
+        self.assertTrue(status.startswith("Da lam moi"))
+        self.assertIn("4 anh vao, 2 anh ra", status)
+        self.assertIn("Camera: chua bat", status)
+        self.assertIn("Arduino: chua ket noi", status)
+        self.assertIn("Nhan dien: car x1", status)
+        app.com_combo.__setitem__.assert_called()
+
+        # Goi lan 2 (camera + serial dang hoat dong) -> khong nhan doi, khong ngat/mo lai
+        app.serial_running = True
+        app.cam_running = True
+        app.cap = mock.Mock()
+        app.refresh_all()
+        self.assertEqual((len(app.entry_records), len(app.exit_records)), (4, 2))
+        self.assertEqual(app.entry_idx, 3)
+        self.assertEqual(app.exit_idx, 1)
+        self.assertEqual(app.parked_uids, {"U1", "U3"})
+        status = app.status_var.get()
+        self.assertIn("Camera: dang bat", status)
+        self.assertIn("Arduino: da ket noi (COM3)", status)
+        for called in (app.start_camera, app.stop_camera, app._connect_serial, app._disconnect_serial):
+            called.assert_not_called()
+
+        # Xem lai anh trong panel bang < > (khong can mo thu muc)
+        app.entry_counter_var = FakeStatusVar()
+        app.entry_info_var = FakeStatusVar()
+        app.entry_img_label = mock.Mock()
+        app.entry_idx = 1
+        del app._show_entry_record  # dung ham that thay vi lambda trong make_app
+        app._show_entry_record()
+        self.assertEqual(app.entry_counter_var.get(), "2 / 4")
+        self.assertIn("U2", app.entry_info_var.get())
+        self.assertIn("car (0.80)", app.entry_info_var.get())
+        app._step_entry(1)
+        self.assertEqual(app.entry_idx, 2)
+        app.entry_counter_var = FakeStatusVar()
+        app._show_entry_record()
+        self.assertEqual(app.entry_counter_var.get(), "3 / 4")
+
+    def test_refresh_all_handles_unreadable_history_csv(self):
+        app = self.make_app()
+        app.root = mock.Mock()
+        app.com_combo = mock.MagicMock()
+        app.com_var = types.SimpleNamespace(get=lambda: "", set=lambda v: None)
+        app.detection_service = None
+        app.serial_running = False
+        app.entry_records = [{"uid": "OLD"}]
+        app.exit_records = [{"uid": "OLD"}]
+        app.parked_uids = {"OLD"}
+        app.entry_idx = 0
+        app.exit_idx = 0
+        appmod.HISTORY_CSV = self.tmp.name  # la thu muc -> khong the mo nhu file CSV
+        app.refresh_all()
+        self.assertEqual(app.entry_records, [])
+        self.assertEqual(app.exit_records, [])
+        self.assertEqual(app.entry_idx, -1)
+        self.assertEqual(app.exit_idx, -1)
+        self.assertEqual(app.parked_uids, set())
+        status = app.status_var.get()
+        self.assertTrue(status.startswith("Da lam moi"))
+        self.assertIn("khong doc duoc CSV lich su", status)
+        self.assertIn("Nhan dien: khong kha dung", status)
+
+    def test_folder_buttons_removed_and_refresh_button_wired(self):
+        source = APP_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        button_texts = []
+        refresh_wired = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "Button":
+                for kw in node.keywords:
+                    if kw.arg == "text" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                        text = kw.value.value.strip()
+                        button_texts.append(text)
+                        if text == "Lam moi":
+                            cmd = next((k.value for k in node.keywords if k.arg == "command"), None)
+                            if isinstance(cmd, ast.Attribute) and cmd.attr == "refresh_all":
+                                refresh_wired = True
+        self.assertNotIn("Mo thu muc", button_texts)
+        self.assertNotIn("_open_folder", source)
+        self.assertIn("Lam moi", button_texts)
+        self.assertTrue(refresh_wired)
+        self.assertIn("_step_entry", source)
+        self.assertIn("_step_exit", source)
+        func_names = [n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
+        self.assertIn("refresh_all", func_names)
+
+    # ---------- Icon / duong dan du lieu / installer ----------
+    def test_data_dir_source_and_frozen_uses_localappdata(self):
+        app_root = str(APP_PATH.parent)
+        self.assertEqual(appmod.DATA_DIR, app_root)
+        self.assertEqual(appmod._resolve_data_dir(), app_root)  # chay .py -> canh file nguon
+        fake_local = os.path.join(self.tmp.name, "LocalAppData")
+        with mock.patch.object(appmod.sys, "frozen", True, create=True), \
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": fake_local}):
+            self.assertEqual(
+                appmod._resolve_data_dir(),
+                os.path.join(fake_local, "QuanLyGuiXeWebcam", "data"),
+            )
+
+    def test_resolve_icon_path_source_and_frozen(self):
+        ico = appmod.resolve_icon_path(".ico")
+        png = appmod.resolve_icon_path(".png")
+        self.assertEqual(ico, os.path.join(str(APP_PATH.parent), "icon", "QuanLyGuiXeWebcam.ico"))
+        self.assertEqual(png, os.path.join(str(APP_PATH.parent), "icon", "QuanLyGuiXeWebcam.png"))
+        self.assertTrue(os.path.exists(ico))
+        self.assertTrue(os.path.exists(png))
+        meipass = os.path.join(self.tmp.name, "_MEI_icon")
+        with mock.patch.object(appmod.sys, "frozen", True, create=True), \
+                mock.patch.object(appmod.sys, "_MEIPASS", meipass, create=True):
+            self.assertEqual(
+                appmod.resolve_icon_path(".ico"),
+                os.path.join(meipass, "icon", "QuanLyGuiXeWebcam.ico"),
+            )
+
+    def test_app_icon_ico_has_all_required_sizes(self):
+        raw = Path(APP_PATH.parent, "icon", "QuanLyGuiXeWebcam.ico").read_bytes()
+        reserved, img_type, count = struct.unpack_from("<HHH", raw, 0)
+        self.assertEqual((reserved, img_type), (0, 1))
+        self.assertEqual(count, 7)
+        sizes = set()
+        for i in range(count):
+            w, h, _colors, _res, _planes, bpp, size, offset = struct.unpack_from("<BBBBHHII", raw, 6 + 16 * i)
+            sizes.add((w or 256, h or 256))
+            self.assertEqual(bpp, 32)
+            self.assertGreater(size, 0)
+            self.assertGreaterEqual(offset, 6 + 16 * count)
+            self.assertLessEqual(offset + size, len(raw))
+        self.assertEqual(
+            sizes,
+            {(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)},
+        )
+
+    def test_window_icon_applies_ico_and_falls_back_gracefully(self):
+        app = self.make_app()
+        app.root = mock.Mock()
+        app._apply_window_icon()
+        ico = appmod.resolve_icon_path(".ico")
+        app.root.iconbitmap.assert_called_once_with(default=ico)
+
+        app2 = self.make_app()
+        app2.root = mock.Mock()
+        with mock.patch.object(appmod, "resolve_icon_path", side_effect=lambda ext: os.path.join(self.tmp.name, "missing" + ext)):
+            app2._apply_window_icon()  # khong co file icon -> khong exception, khong chan app
+        app2.root.iconbitmap.assert_not_called()
+        app2.root.iconphoto.assert_not_called()
+
+    def test_installer_and_build_script_config(self):
+        iss_path = APP_PATH.parent / "installer" / "QuanLyGuiXeWebcam.iss"
+        self.assertTrue(iss_path.exists())
+        text = iss_path.read_text(encoding="utf-8-sig")
+        self.assertIn("PrivilegesRequired=lowest", text)
+        self.assertIn(r"DefaultDirName={localappdata}\Programs\{#MyAppDirName}", text)
+        self.assertNotIn("{pf}", text)
+        self.assertNotIn("{commonpf}", text)
+        self.assertIn('#define MyAppVersion "1.0.1"', text)
+        self.assertIn('SetupIconFile=..\\icon\\QuanLyGuiXeWebcam.ico', text)
+        self.assertIn('Name: "desktopicon"', text)
+        self.assertIn("Tasks: desktopicon", text)
+        self.assertIn('[Run]', text)
+        self.assertIn("postinstall skipifsilent", text)
+        self.assertIn('Source: "..\\QuanLyGuiXe_Webcam.exe"', text)
+        self.assertNotRegex(text, r"(?m)^\s*\[UninstallDelete\]")  # khong xoa du lieu nguoi dung khi go cai dat
+
+        bat = (APP_PATH.parent / "build_windows.bat").read_text(encoding="utf-8")
+        self.assertIn("--icon \"%~dp0icon\\QuanLyGuiXeWebcam.ico\"", bat)
+        self.assertIn("--add-data \"%~dp0icon;icon\"", bat)
+        self.assertIn("--add-data \"%~dp0models;models\"", bat)
+        self.assertIn("ISCC", bat)
+        self.assertIn("installer\\QuanLyGuiXeWebcam.iss", bat)
 
 
 if __name__ == "__main__":

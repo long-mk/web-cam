@@ -7,6 +7,8 @@ CAM,ENTRY,<UID>,<unix_timestamp>
 CAM,EXIT,<UID>,<unix_timestamp>
 ```
 
+Ngoài ra ứng dụng có **nhận diện loại phương tiện** (car / motorcycle / bus / truck) bằng model YOLOX-s COCO chạy cục bộ qua OpenCV DNN, hiển thị khung nhận diện trên camera trực tiếp và trong ảnh sự kiện, đồng thời ghi loại xe + độ tin cậy vào CSV. Ứng dụng **không nhận diện biển số xe** (không OCR).
+
 ## 1. Cài đặt
 
 1. Cài **Python 3** cho Windows (python.org), nhớ tick **Add python.exe to PATH**. Tkinter có sẵn trong bản cài Python chính thức.
@@ -16,7 +18,16 @@ CAM,EXIT,<UID>,<unix_timestamp>
 py -m pip install -r requirements.txt
 ```
 
-Nếu dùng lệnh `python` thay cho `py` cũng được. Các thư viện gồm `opencv-python`, `pyserial`, `Pillow`.
+Nếu dùng lệnh `python` thay cho `py` cũng được. Các thư viện gồm `opencv-python>=4.8.0` (kèm `numpy`), `pyserial`, `Pillow`.
+
+Thư mục `models/` cần nằm cạnh file `.py`:
+
+```text
+models/
+├── object_detection_yolox_2022nov.onnx   # YOLOX-s COCO (OpenCV Zoo), ~35.9 MB
+├── README.md                             # mô tả model gốc từ OpenCV Zoo
+└── LICENSE                               # Apache-2.0 của OpenCV Zoo
+```
 
 ## 2. Chạy ứng dụng
 
@@ -25,6 +36,25 @@ py webcam_gui_xe_nhom6.py
 ```
 
 Có thể chạy thử khi chưa cắm Arduino: chọn camera rồi bấm **Test VÀO** / **Test RA**.
+
+### Nhận diện phương tiện
+
+- Model `YOLOX-s` (COCO 80 lớp, OpenCV Zoo, `object_detection_yolox_2022nov.onnx`) chỉ giữ 4 lớp phương tiện: `car` (2), `motorcycle` (3), `bus` (5), `truck` (7). Các lớp khác (người, xe đạp, ...) bị bỏ qua.
+- Thanh điều khiển ngay trên khung camera trực tiếp:
+  - **Nhan dien phuong tien**: bật/tắt nhận diện. Khi tắt, app chỉ chụp ảnh và ghi lịch sử như cũ.
+  - **Nguong tin cay**: trượt trong khoảng `0.10 – 0.70`, mặc định `0.20`. Hạ ngưỡng (ví dụ `0.10 – 0.15`) giúp bắt được vật thể nhỏ/khó như xe đồ chơi nhưng dễ sinh nhận diện nhầm; nâng ngưỡng giúp chắc chắn hơn nhưng dễ bỏ sót.
+  - Dòng trạng thái **Nhan dien:** hiển thị loại xe và số lượng đang thấy, ví dụ `Nhan dien: car x1, motorcycle x2 (tong 3)`, `Nhan dien: khong thay xe`, `Nhan dien: tat`.
+- Khung nhận diện (tên lớp + độ tin cậy, ví dụ `car 0.87`) được vẽ trên camera trực tiếp và **được vẽ luôn vào ảnh sự kiện** lưu trong `anh_vao/` / `anh_ra/`.
+- Model được tải trong thread nền; nếu thiếu file model hoặc model lỗi, ứng dụng **vẫn chạy bình thường** (chụp ảnh, ghi CSV) và hiện `Nhan dien: khong tai duoc mo hinh (van chup anh binh thuong)`. Lỗi nhận diện khi chụp cũng không chặn việc lưu ảnh/CSV.
+- Máy không có GPU vẫn chạy CPU (mỗi lần nhận diện khoảng 0.2–0.5 giây tùy CPU). Ảnh sự kiện được nhận diện đồng bộ lúc chụp nên có thể trễ nhẹ.
+
+**Lưu ý về mô hình nhỏ / xe đồ chơi:** đây là detector COCO huấn luyện trên ảnh thực tế, **không đảm bảo** nhận ra xe đồ chơi kích thước nhỏ. Model có thể gắn nhãn `car`/`motorcycle`/`truck` cho xe đồ chơi nếu thấy đủ rõ, nhưng **không phân biệt được xe thật và xe đồ chơi**. Để tăng khả năng nhận diện: đặt camera gần vật thể, vật thể chiếm phần lớn khung hình, đủ sáng, ít vật che; thử hạ ngưỡng xuống `0.10 – 0.15` và theo dõi dòng trạng thái. Không dùng model này để nhận diện biển số.
+
+### Xem lại ảnh lịch sử trong ứng dụng
+
+- Hai khung **ANH XE DI VAO** và **ANH XE DI RA** là nơi xem lại lịch sử ảnh ngay trong app: dùng nút `<` `>` để chuyển ảnh trước/sau, số thứ tự hiển thị dạng `2 / 5`; thông tin thẻ, loại thẻ, loại phương tiện và giờ chụp nằm ngay dưới ảnh. Không cần mở thư mục bằng File Explorer.
+- Nút **Lam moi** trên thanh trên cùng đọc lại `lich_su_gui_xe.csv` từ đầu (không nhân đôi ảnh đã có), cập nhật danh sách cổng COM, số xe trong bãi, dòng trạng thái nhận diện và thanh trạng thái (ghi rõ trạng thái camera, Arduino, model). Làm mới **không mở lại camera** và **không ngắt kết nối Arduino** đang chạy.
+- Khi khởi động, lịch sử trong CSV được tải sẵn vào 2 khung; nếu không đọc được CSV, thanh trạng thái báo lỗi và danh sách trong app được làm trống an toàn (file CSV không bị xóa).
 
 ## 3. Chọn camera
 
@@ -41,24 +71,60 @@ Sau khi chọn, bấm **Bat cam**. Ứng dụng mặc định mở `Cam 0` khi k
 3. Trên LCD 20x4 của mạch, vào mục `GUI XE VA LAY XE`.
 4. Khi quẹt thẻ và xe qua cảm biến, Arduino gửi chuỗi `CAM,ENTRY,...` hoặc `CAM,EXIT,...`; ứng dụng tự chụp ảnh và ghi lịch sử.
 
-## 5. Thư mục lưu trữ (tạo cạnh file `.py` hoặc `.exe`)
+## 5. Thư mục lưu trữ (ảnh chụp + CSV lịch sử)
 
-- `anh_vao/`: ảnh xe đi vào, tên dạng `YYYYMMDD_HHMMSS_VAO_<UID>.jpg`. Nếu trùng tên (cùng UID, cùng giây) sẽ thêm `_1`, `_2`, ...
+**Vị trí dữ liệu tùy cách chạy:**
+
+- Chạy bằng mã nguồn (`py webcam_gui_xe_nhom6.py`): dữ liệu nằm **cạnh file `.py`** (thư mục `exports`).
+- Chạy bằng bản `.exe` (kể cả bản cài đặt): dữ liệu nằm tại **`%LOCALAPPDATA%\QuanLyGuiXeWebcam\data`** (ví dụ `C:\Users\<tên>\AppData\Local\QuanLyGuiXeWebcam\data`), gồm `anh_vao\`, `anh_ra\`, `lich_su_gui_xe.csv`. Thư mục này **nằm ngoài thư mục cài đặt**, nên được giữ nguyên khi cập nhật hoặc gỡ cài đặt và không cần quyền ghi vào thư mục cài đặt. (Bản `.exe` cũ lưu dữ liệu cạnh file `.exe`; nếu cần dùng lại dữ liệu cũ, hãy chép `anh_vao/`, `anh_ra/`, `lich_su_gui_xe.csv` vào đường dẫn mới — ứng dụng không tự di chuyển.)
+
+Các file/thư mục được tạo:
+
+- `anh_vao/`: ảnh xe đi vào, tên dạng `YYYYMMDD_HHMMSS_VAO_<UID>.jpg`. Nếu trùng tên (cùng UID, cùng giây) sẽ thêm `_1`, `_2`, ... (kèm khung nhận diện nếu có).
 - `anh_ra/`: ảnh xe đi ra, tên dạng `YYYYMMDD_HHMMSS_RA_<UID>.jpg` (quy tắc chống trùng tương tự).
-- `lich_su_gui_xe.csv`: lịch sử các lượt chụp (`event,uid,card_type,timestamp_str,image_path`), header UTF-8 có BOM để mở trực tiếp bằng Excel; các dòng ghi thêm không chèn BOM.
+- `lich_su_gui_xe.csv`: lịch sử các lượt chụp, header UTF-8 có BOM để mở trực tiếp bằng Excel; các dòng ghi thêm không chèn BOM.
+
+Cột CSV (7 cột):
+
+```text
+event,uid,card_type,timestamp_str,image_path,vehicle_type,vehicle_confidence
+```
+
+- `vehicle_type`: `car` / `motorcycle` / `bus` / `truck` (lớp có điểm cao nhất trong ảnh sự kiện), để trống nếu tắt nhận diện, không thấy xe, hoặc model không khả dụng.
+- `vehicle_confidence`: độ tin cậy dạng `0.87` (2 chữ số thập phân), để trống nếu không có loại xe.
 
 Lưu ý:
 - Nếu `cv2.imwrite` lỗi, ứng dụng báo trên thanh trạng thái và **không** ghi CSV / không cập nhật lịch sử cho lượt đó.
-- Nếu file CSV trống hoặc thiếu/sai header, ứng dụng tự sao lưu bản cũ thành `lich_su_gui_xe.csv.bak_<thời gian>` rồi dựng lại header và giữ nguyên dữ liệu cũ; không tự xóa lịch sử.
+- **Tương thích lịch sử cũ:** file CSV 5 cột của bản trước (`event,uid,card_type,timestamp_str,image_path`) được tự sao lưu thành `lich_su_gui_xe.csv.bak_<thời gian>` rồi thay header bằng bản 7 cột, giữ nguyên toàn bộ dòng cũ (không xóa lịch sử); các dòng cũ thiếu 2 cột mới được đọc với loại xe để trống và hiển thị `Phuong tien: -`. File CSV trống hoặc header lỗi cũng được sao lưu tương tự trước khi sửa.
 - Không nên mở `lich_su_gui_xe.csv` bằng Excel trong lúc đang chạy ứng dụng (Excel khóa file có thể làm lỗi ghi CSV).
 
 ## 6. Dùng bản `.exe` độc lập (không cần cài Python)
 
-File `QuanLyGuiXe_Webcam.exe` (cùng thư mục `exports`) đã đóng gói sẵn OpenCV, Pillow, pyserial và Tkinter. Chỉ cần nhấp đúp để chạy; ảnh và `lich_su_gui_xe.csv` vẫn được tạo cạnh file `.exe`.
+File `QuanLyGuiXe_Webcam.exe` (cùng thư mục `exports`) đã đóng gói sẵn OpenCV, Pillow, pyserial, Tkinter, **model nhận diện** và **icon ứng dụng** (nằm trong gói, không cần thư mục `models/` / `icon/` cạnh file `.exe`). Chỉ cần nhấp đúp để chạy; ảnh và `lich_su_gui_xe.csv` được tạo tại `%LOCALAPPDATA%\QuanLyGuiXeWebcam\data` (xem mục 5).
 
-Muốn build lại từ mã nguồn trên Windows: nhấp đúp hoặc chạy `build_windows.bat` trong thư mục `exports` (script tự cài `requirements.txt` + PyInstaller, thư mục tạm đặt ở `..\build_webcam_exe`).
+Muốn build lại từ mã nguồn trên Windows: nhấp đúp hoặc chạy `build_windows.bat` trong thư mục `exports`. Script tự cài `requirements.txt` + PyInstaller, đóng gói `models/` và `icon/` bằng `--add-data`, gắn icon bằng `--icon icon\QuanLyGuiXeWebcam.ico`, thư mục tạm đặt ở `..\build_webcam_exe`; sau đó nếu tìm thấy **Inno Setup 6** (`ISCC.exe` trong PATH hoặc thư mục cài mặc định) script tự biên dịch `installer\QuanLyGuiXeWebcam.iss` thành `QuanLyGuiXeWebcam_Setup.exe`. Nếu chưa có Inno Setup 6, script vẫn tạo `.exe` và in hướng dẫn cài Inno Setup 6 (https://jrsoftware.org/isdl.php) rồi chạy lại.
 
-## 7. Chạy kiểm thử (không cần webcam/Arduino thật)
+## 7. Bộ cài đặt Windows (Setup) và gỡ cài đặt
+
+File `QuanLyGuiXeWebcam_Setup.exe` (Inno Setup, phiên bản ứng dụng `1.0.1`) cài đặt theo **từng người dùng**, không cần quyền admin:
+
+- Cài vào `%LOCALAPPDATA%\Programs\QuanLyGuiXeWebcam` (mặc định; có thể đổi trong bộ cài), **không dùng Program Files**.
+- Tạo shortcut trong **Start Menu**; shortcut **Desktop** là tùy chọn (task `desktopicon`, mặc định không tick).
+- Đăng ký trong **Settings → Apps → Installed apps** (và Control Panel) với tên `Quản lý gửi xe Webcam - Nhóm 6`; có thể chọn chạy ứng dụng ngay sau khi cài.
+- Icon của bộ cài, shortcut, cửa sổ ứng dụng và file `.exe` dùng chung icon `icon\QuanLyGuiXeWebcam.ico` (16–256 px).
+- Cài im lặng (không hiện hộp thoại):
+
+```bat
+QuanLyGuiXeWebcam_Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+```
+
+Thêm `/MERGETASKS="desktopicon"` nếu muốn tạo shortcut Desktop; thêm `/DIR="D:\ThuMuc"` nếu muốn đổi thư mục cài. Muốn không tạo nhóm Start Menu, thêm `/NOICONS`.
+
+**Gỡ cài đặt:** vào Settings → Apps (hoặc chạy `unins000.exe` trong thư mục cài đặt). Bộ gỡ chỉ xóa các file đã cài (`QuanLyGuiXe_Webcam.exe`, README, icon, tài liệu giấy phép), shortcut và mục đăng ký; **không xóa dữ liệu người dùng** trong `%LOCALAPPDATA%\QuanLyGuiXeWebcam\data`. Nếu muốn xóa cả dữ liệu, hãy tự xóa thư mục đó sau khi gỡ.
+
+Lưu ý: cả `QuanLyGuiXe_Webcam.exe`, `QuanLyGuiXeWebcam_Setup.exe` lẫn file đã cài đều **chưa được ký số**, nên Windows SmartScreen có thể cảnh báo ở lần chạy đầu — chọn "More info → Run anyway" nếu bạn tin tưởng nguồn.
+
+## 8. Chạy kiểm thử (không cần webcam/Arduino thật)
 
 Tại thư mục `exports`:
 
@@ -66,4 +132,8 @@ Tại thư mục `exports`:
 py -m unittest discover -s tests -v
 ```
 
-Bộ test dùng thiết bị giả lập (mock) cho OpenCV/Pillow/pyserial, kiểm tra parser giao thức, CSV không có BOM ở giữa file, chống trùng tên ảnh và trường hợp lưu ảnh thất bại không ghi CSV.
+Bộ test (34 test) dùng thiết bị giả lập (mock) cho OpenCV/Pillow/pyserial, kiểm tra: parser giao thức; CSV không có BOM ở giữa file; chống trùng tên ảnh; lưu ảnh thất bại không ghi CSV; đóng serial an toàn; ánh xạ lớp COCO (car/motorcycle/bus/truck); giải mã output YOLOX + NMS (lọc lớp không phải phương tiện); ghi `vehicle_type`/`vehicle_confidence` vào CSV; migrate CSV 5 cột cũ và đọc lại lịch sử cũ; service nhận diện chịu lỗi khi thiếu model hoặc inference lỗi; nút **Lam moi** gọi 2 lần không nhân đôi lịch sử, dựng lại chỉ số/parked UID và không mở lại camera/ngắt serial; CSV lỗi khi làm mới được xử lý an toàn; không còn nút mở thư mục và nút **Lam moi** được nối đúng vào `refresh_all`; đường dẫn dữ liệu khi chạy `.py`/`.exe` (LocalAppData); icon `.ico` đủ 7 kích thước 16–256 px, gắn icon cửa sổ và fallback an toàn khi thiếu icon; cấu hình installer per-user (`PrivilegesRequired=lowest`), không có `[UninstallDelete]` và build script có `--icon`/`--add-data icon`/`ISCC`. Không cần webcam, Arduino hay model ONNX thật để chạy test (test giải mã cần `numpy`, tự bỏ qua nếu thiếu).
+
+## 9. Giấy phép model
+
+Model và mã tham chiếu lấy từ [OpenCV Zoo - object_detection_yolox](https://github.com/opencv/opencv_zoo/tree/main/models/object_detection_yolox) (YOLOX-s COCO, `object_detection_yolox_2022nov.onnx`), giấy phép **Apache-2.0** — xem `models/LICENSE` và `models/README.md`. Phần mã ứng dụng và firmware trong thư mục này thuộc đồ án Nhóm 6.

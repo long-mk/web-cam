@@ -10,6 +10,10 @@ Bo cuc 3 phan:
   - Tren giua: Camera truc tiep
   - Duoi trai: Anh xe di vao (+ nut < > xem lai)
   - Duoi phai: Anh xe di ra (+ nut < > xem lai)
+
+Nhan dien phuong tien (tuy chon): OpenCV DNN + YOLOX-s COCO (OpenCV Zoo,
+Apache-2.0) chi de ve khung / ghi loai xe (car, motorcycle, bus, truck).
+Khong nhan dien bien so xe. Neu thieu model, app van chup anh va luu lich su.
 """
 
 import csv
@@ -28,6 +32,11 @@ import cv2
 from PIL import Image, ImageTk
 
 try:
+    import numpy as np
+except ImportError:
+    np = None
+
+try:
     import serial
     import serial.tools.list_ports
     HAS_SERIAL = True
@@ -42,14 +51,59 @@ def _resolve_app_dir() -> str:
     return os.path.dirname(os.path.abspath(__file__))
 
 
+def _resolve_data_dir() -> str:
+    """Thu muc du lieu nguoi dung (anh chup + CSV lich su).
+
+    - Ban .exe (frozen): %LOCALAPPDATA%\\QuanLyGuiXeWebcam\\data, nam ngoai thu muc cai dat
+      de du lieu khong bi xoa khi cap nhat / go cai dat va khong can quyen ghi vao Program Files.
+    - Chay file .py: giu canh file nguon (APP_DIR) nhu truoc.
+    """
+    if getattr(sys, "frozen", False):
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+        return os.path.join(base, "QuanLyGuiXeWebcam", "data")
+    return APP_DIR
+
+
 APP_DIR = _resolve_app_dir()
-DIR_ENTRY = os.path.join(APP_DIR, "anh_vao")
-DIR_EXIT = os.path.join(APP_DIR, "anh_ra")
-HISTORY_CSV = os.path.join(APP_DIR, "lich_su_gui_xe.csv")
+DATA_DIR = _resolve_data_dir()
+DIR_ENTRY = os.path.join(DATA_DIR, "anh_vao")
+DIR_EXIT = os.path.join(DATA_DIR, "anh_ra")
+HISTORY_CSV = os.path.join(DATA_DIR, "lich_su_gui_xe.csv")
+
+
+def resolve_icon_path(ext: str = ".ico") -> str:
+    """Icon app: icon/QuanLyGuiXeWebcam.(ico|png) canh file .py hoac trong sys._MEIPASS khi dong goi."""
+    rel = os.path.join("icon", "QuanLyGuiXeWebcam" + ext)
+    if getattr(sys, "frozen", False):
+        base = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(sys.executable))
+        return os.path.join(base, rel)
+    return os.path.join(APP_DIR, rel)
 
 BAUD_RATE = 9600
 MAX_PARKING_SLOTS = 20
-CSV_HEADER = ["event", "uid", "card_type", "timestamp_str", "image_path"]
+CSV_HEADER = ["event", "uid", "card_type", "timestamp_str", "image_path", "vehicle_type", "vehicle_confidence"]
+# Header 5 cot cua ban cu (truoc khi them nhan dien phuong tien) - duoc migrate an toan
+LEGACY_CSV_HEADERS = [
+    ["event", "uid", "card_type", "timestamp_str", "image_path"],
+]
+
+# --- NHAN DIEN PHUONG TIEN (YOLOX-s COCO, OpenCV Zoo) ---
+MODEL_REL_PATH = os.path.join("models", "object_detection_yolox_2022nov.onnx")
+DETECTION_INPUT_SIZE = 640
+# COCO class id -> ten lop phuong tien duoc ho tro
+COCO_VEHICLE_CLASSES = {2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
+DETECTION_CONF_DEFAULT = 0.20
+DETECTION_CONF_MIN = 0.10
+DETECTION_CONF_MAX = 0.70
+DETECTION_NMS_THRESHOLD = 0.45
+DETECTION_COLORS = {
+    "car": (0, 200, 0),
+    "motorcycle": (255, 160, 0),
+    "bus": (0, 140, 255),
+    "truck": (200, 0, 200),
+}
+ENTRY_INFO_DEFAULT = "Ma the: -  |  Loai: -  |  Phuong tien: -  |  Gio vao: -"
+EXIT_INFO_DEFAULT = "Ma the: -  |  Loai: -  |  Phuong tien: -  |  Gio ra: -"
 
 # Phan loai the co dinh khop voi code Arduino
 CARD_TYPES = {
@@ -124,6 +178,14 @@ def ensure_csv_file(path: str = None) -> str:
     if old_bytes.startswith(codecs.BOM_UTF8):
         old_bytes = old_bytes[len(codecs.BOM_UTF8):]
     old_bytes = old_bytes.replace(codecs.BOM_UTF8, b"")
+    # Header 5 cot ban cu: sau khi backup, thay header cu bang header 7 cot va giu nguyen du lieu
+    first_line, sep, rest = old_bytes.partition(b"\n")
+    try:
+        first_fields = [field.strip() for field in first_line.decode("utf-8").rstrip("\r").split(",")]
+    except UnicodeDecodeError:
+        first_fields = None
+    if sep and first_fields in LEGACY_CSV_HEADERS:
+        old_bytes = rest
     if old_bytes and not old_bytes.endswith((b"\n", b"\r")):
         old_bytes += b"\r\n"
     header_bytes = (",".join(CSV_HEADER) + "\r\n").encode("utf-8")
@@ -178,6 +240,394 @@ def parse_serial_line(raw: str):
     return ev_type, uid, format_timestamp(ts_raw)
 
 
+# ---------------- NHAN DIEN PHUONG TIEN (YOLOX-s COCO) ----------------
+def resolve_model_path() -> str:
+    """Model YOLOX: models/... canh file .py, hoac trong sys._MEIPASS khi dong goi PyInstaller."""
+    if getattr(sys, "frozen", False):
+        base = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(sys.executable))
+        return os.path.join(base, MODEL_REL_PATH)
+    return os.path.join(APP_DIR, MODEL_REL_PATH)
+
+
+def clamp_detection_threshold(value) -> float:
+    """Giu nguong tin cay trong khoang [0.10, 0.70]."""
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return DETECTION_CONF_DEFAULT
+    return max(DETECTION_CONF_MIN, min(DETECTION_CONF_MAX, round(val, 2)))
+
+
+def _yolox_anchors(input_size: int = DETECTION_INPUT_SIZE):
+    """Tai tao grid + stride giong opencv_zoo/models/object_detection_yolox/yolox.py."""
+    grids, expanded_strides = [], []
+    for stride in (8, 16, 32):
+        size = input_size // stride
+        xv, yv = np.meshgrid(np.arange(size), np.arange(size))
+        grid = np.stack((xv, yv), 2).reshape(1, -1, 2)
+        grids.append(grid)
+        expanded_strides.append(np.full((1, grid.shape[1], 1), stride, dtype=np.float32))
+    return (
+        np.concatenate(grids, 1).astype(np.float32),
+        np.concatenate(expanded_strides, 1).astype(np.float32),
+    )
+
+
+def _nms_xywh(boxes, scores, iou_threshold: float):
+    """Greedy NMS thuan Python (box dang x, y, w, h)."""
+    order = sorted(range(len(boxes)), key=lambda i: scores[i], reverse=True)
+    keep = []
+    while order:
+        i = order.pop(0)
+        keep.append(i)
+        bx, by, bw, bh = boxes[i]
+        rest = []
+        for j in order:
+            x, y, w, h = boxes[j]
+            ix1, iy1 = max(bx, x), max(by, y)
+            ix2, iy2 = min(bx + bw, x + w), min(by + bh, y + h)
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            union = bw * bh + w * h - inter
+            iou = inter / union if union > 0 else 0.0
+            if iou <= iou_threshold:
+                rest.append(j)
+        order = rest
+    return keep
+
+
+def decode_yolox_output(output, conf_threshold: float = DETECTION_CONF_DEFAULT,
+                        nms_threshold: float = DETECTION_NMS_THRESHOLD,
+                        input_size: int = DETECTION_INPUT_SIZE, original_size=None, ratio=None):
+    """Giai ma output tho (1, 8400, 85) cua YOLOX-s COCO thanh list box phuong tien.
+
+    Chi giu car (2), motorcycle (3), bus (5), truck (7); cac lop khac (nguoi, xe dap...)
+    bi loai. Toa do box tra ve theo kich thuoc anh goc (x, y, w, h).
+    """
+    if np is None or output is None:
+        return []
+    dets = np.asarray(output, dtype=np.float32)
+    if dets.ndim == 3:
+        dets = dets[0]
+    if dets.ndim != 2 or dets.shape[1] < 85:
+        return []
+    try:
+        conf_threshold = float(conf_threshold)
+    except (TypeError, ValueError):
+        conf_threshold = DETECTION_CONF_DEFAULT
+    grids, expanded_strides = _yolox_anchors(input_size)
+    if dets.shape[0] != grids.shape[1]:
+        return []
+
+    xy = (dets[:, :2] + grids[0]) * expanded_strides[0]
+    wh = np.exp(np.clip(dets[:, 2:4], -20.0, 20.0)) * expanded_strides[0]
+    scores_all = dets[:, 4:5] * dets[:, 5:85]
+    cls_ids = np.argmax(scores_all, axis=1)
+    scores = scores_all[np.arange(scores_all.shape[0]), cls_ids]
+
+    if ratio is None:
+        if original_size and original_size[0] > 0 and original_size[1] > 0:
+            orig_w, orig_h = original_size
+            ratio = min(input_size / float(orig_h), input_size / float(orig_w))
+        else:
+            ratio = 1.0
+    ratio = float(ratio) or 1.0
+
+    boxes, box_scores, box_labels = [], [], []
+    for idx in np.nonzero(scores >= conf_threshold)[0]:
+        cls_id = int(cls_ids[idx])
+        label = COCO_VEHICLE_CLASSES.get(cls_id)
+        if label is None:
+            continue
+        cx, cy = float(xy[idx, 0]), float(xy[idx, 1])
+        bw, bh = float(wh[idx, 0]), float(wh[idx, 1])
+        x = (cx - bw / 2.0) / ratio
+        y = (cy - bh / 2.0) / ratio
+        w = bw / ratio
+        h = bh / ratio
+        if original_size and original_size[0] > 0 and original_size[1] > 0:
+            orig_w, orig_h = original_size
+            x1 = max(0.0, min(float(orig_w), x))
+            y1 = max(0.0, min(float(orig_h), y))
+            x2 = max(0.0, min(float(orig_w), x + w))
+            y2 = max(0.0, min(float(orig_h), y + h))
+            x, y, w, h = x1, y1, x2 - x1, y2 - y1
+        if w <= 1.0 or h <= 1.0:
+            continue
+        boxes.append((x, y, w, h))
+        box_scores.append(float(scores[idx]))
+        box_labels.append((cls_id, label))
+    if not boxes:
+        return []
+
+    keep = _nms_xywh(boxes, box_scores, float(nms_threshold))
+    results = []
+    for i in keep:
+        x, y, w, h = boxes[i]
+        cls_id, label = box_labels[i]
+        results.append({
+            "class_id": cls_id,
+            "label": label,
+            "score": round(float(box_scores[i]), 4),
+            "box": (int(round(x)), int(round(y)), int(round(w)), int(round(h))),
+        })
+    return results
+
+
+def _letterbox_yolox(frame_bgr, input_size: int = DETECTION_INPUT_SIZE):
+    """BGR -> RGB, letterbox vuong (padding 114) giong demo OpenCV Zoo."""
+    h, w = frame_bgr.shape[:2]
+    ratio = min(input_size / float(h), input_size / float(w))
+    new_w, new_h = max(1, int(w * ratio)), max(1, int(h * ratio))
+    rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+    resized = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+    padded = np.full((input_size, input_size, 3), 114.0, dtype=np.float32)
+    padded[:new_h, :new_w] = resized
+    return padded, ratio
+
+
+def _frame_shape(frame):
+    shape = getattr(frame, "shape", None)
+    try:
+        return (int(shape[0]), int(shape[1]))
+    except (TypeError, IndexError, ValueError):
+        return None
+
+
+def draw_detections(frame, detections):
+    """Ve khung + ten lop + do tin cay len frame (tra ve chinh frame)."""
+    if frame is None or not detections:
+        return frame
+    for det in detections:
+        try:
+            x, y, w, h = [int(round(float(v))) for v in det.get("box", (0, 0, 0, 0))]
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if w <= 0 or h <= 0:
+            continue
+        label = str(det.get("label") or "?")
+        try:
+            score = float(det.get("score", 0.0))
+        except (TypeError, ValueError):
+            score = 0.0
+        color = DETECTION_COLORS.get(label, (0, 255, 0))
+        text = f"{label} {score:.2f}"
+        x2, y2 = x + w, y + h
+        cv2.rectangle(frame, (x, y), (x2, y2), color, 2)
+        ty = y - 6 if y - 6 > 16 else y + 18
+        cv2.putText(frame, text, (x, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(frame, text, (x, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 1, cv2.LINE_AA)
+    return frame
+
+
+def summarize_detections(detections):
+    """Vi du: 'car x1, motorcycle x2' hoac 'khong thay xe'."""
+    counts = {}
+    for det in detections or []:
+        try:
+            label = str(det.get("label") or "?")
+        except AttributeError:
+            continue
+        counts[label] = counts.get(label, 0) + 1
+    if not counts:
+        return "khong thay xe"
+    order = [c for c in ("car", "motorcycle", "bus", "truck") if c in counts]
+    order += sorted(k for k in counts if k not in order)
+    return ", ".join(f"{label} x{counts[label]}" for label in order)
+
+
+def summarize_detection_status(snapshot):
+    """Chuoi trang thai ngan gon cho UI tu snapshot cua DetectionService."""
+    if not isinstance(snapshot, dict):
+        return "Nhan dien: khong kha dung"
+    if snapshot.get("load_error"):
+        return "Nhan dien: khong tai duoc mo hinh (van chup anh binh thuong)"
+    if not snapshot.get("loaded"):
+        return "Nhan dien: dang tai mo hinh..."
+    if not snapshot.get("enabled"):
+        return "Nhan dien: tat"
+    dets = snapshot.get("detections") or []
+    if not dets:
+        return "Nhan dien: khong thay xe"
+    return f"Nhan dien: {summarize_detections(dets)} (tong {len(dets)})"
+
+
+def format_vehicle_info(record):
+    """Thong tin phuong tien de hien thi / ghi chu: 'car (0.87)' hoac '-'."""
+    if not isinstance(record, dict):
+        return "-"
+    vtype = str(record.get("vehicle_type") or "").strip()
+    if not vtype:
+        return "-"
+    conf = record.get("vehicle_confidence")
+    try:
+        if conf is not None and str(conf).strip() != "":
+            return f"{vtype} ({float(conf):.2f})"
+    except (TypeError, ValueError):
+        pass
+    return vtype
+
+
+class VehicleDetector:
+    """Wrapper cv2.dnn cho model YOLOX-s COCO ONNX (CPU)."""
+
+    def __init__(self, model_path=None):
+        if np is None:
+            raise RuntimeError("Thieu numpy")
+        self.model_path = model_path or resolve_model_path()
+        if not os.path.exists(self.model_path):
+            raise FileNotFoundError(self.model_path)
+        if hasattr(cv2, "dnn") and hasattr(cv2.dnn, "readNetFromONNX"):
+            self.net = cv2.dnn.readNetFromONNX(self.model_path)
+        else:
+            self.net = cv2.dnn.readNet(self.model_path)
+        self._lock = threading.Lock()
+
+    def detect(self, frame, conf_threshold: float = DETECTION_CONF_DEFAULT):
+        if frame is None:
+            raise ValueError("frame is None")
+        padded, ratio = _letterbox_yolox(frame)
+        blob = np.transpose(padded, (2, 0, 1))[np.newaxis, ...].astype(np.float32)
+        with self._lock:
+            self.net.setInput(blob)
+            outs = self.net.forward(self.net.getUnconnectedOutLayersNames())
+        if not outs:
+            return []
+        shape = _frame_shape(frame) or (0, 0)
+        return decode_yolox_output(
+            outs[0], conf_threshold, DETECTION_NMS_THRESHOLD, DETECTION_INPUT_SIZE,
+            original_size=(shape[1], shape[0]), ratio=ratio,
+        )
+
+
+class DetectionService:
+    """Tai model + chay nhan dien o thread nen de vong lap Tkinter khong bi treo."""
+
+    def __init__(self, model_path=None, enabled: bool = True, threshold: float = DETECTION_CONF_DEFAULT):
+        self.model_path = model_path if model_path is not None else resolve_model_path()
+        self.enabled = bool(enabled)
+        self.threshold = clamp_detection_threshold(threshold)
+        self.detector = None
+        self.loaded = False
+        self.load_error = None
+        self.infer_error = None
+        self._lock = threading.Lock()
+        self._frame = None
+        self._frame_shape = None
+        self._frame_seq = 0
+        self._last_seq = 0
+        self._detections = []
+        self._result_shape = None
+        self._stop_evt = threading.Event()
+        self._wake = threading.Event()
+        self._thread = None
+
+    def start(self):
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_evt.clear()
+        self._thread = threading.Thread(target=self._worker_loop, name="nhan-dien-xe", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 2.0):
+        self._stop_evt.set()
+        self._wake.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout)
+        self._thread = None
+
+    def set_enabled(self, enabled):
+        with self._lock:
+            self.enabled = bool(enabled)
+            if not self.enabled:
+                self._detections = []
+        self._wake.set()
+
+    def set_threshold(self, value):
+        with self._lock:
+            self.threshold = clamp_detection_threshold(value)
+
+    def submit_frame(self, frame):
+        if frame is None:
+            return
+        with self._lock:
+            self._frame = frame.copy() if hasattr(frame, "copy") else frame
+            self._frame_shape = _frame_shape(frame)
+            self._frame_seq += 1
+        self._wake.set()
+
+    def _load_detector(self):
+        return VehicleDetector(self.model_path)
+
+    def _worker_loop(self):
+        try:
+            detector = self._load_detector()
+        except Exception as exc:
+            with self._lock:
+                self.load_error = f"{type(exc).__name__}: {exc}"
+                self.loaded = False
+            return
+        with self._lock:
+            self.detector = detector
+            self.loaded = True
+            self.load_error = None
+        while not self._stop_evt.is_set():
+            self._wake.wait(0.05)
+            self._wake.clear()
+            if self._stop_evt.is_set():
+                break
+            with self._lock:
+                if not self.enabled:
+                    self._detections = []
+                    self._result_shape = self._frame_shape
+                    self._last_seq = self._frame_seq
+                    continue
+                if self._frame is None or self._frame_seq == self._last_seq:
+                    continue
+                frame = self._frame
+                shape = self._frame_shape
+                threshold = self.threshold
+                self._last_seq = self._frame_seq
+            try:
+                dets = detector.detect(frame, threshold)
+                err = None
+            except Exception as exc:
+                dets = []
+                err = f"{type(exc).__name__}: {exc}"
+            with self._lock:
+                self._detections = dets if isinstance(dets, list) else []
+                self._result_shape = shape
+                self.infer_error = err
+
+    def snapshot(self):
+        with self._lock:
+            return {
+                "loaded": self.loaded,
+                "enabled": self.enabled,
+                "load_error": self.load_error,
+                "infer_error": self.infer_error,
+                "detections": [dict(d) for d in self._detections],
+                "shape": self._result_shape,
+            }
+
+    def detect_now(self, frame, threshold=None):
+        """Nhan dien dong bo cho anh su kien; moi loi -> tra ve [] (khong lam hong viec luu anh)."""
+        if frame is None:
+            return []
+        with self._lock:
+            detector = self.detector
+            thr = self.threshold if threshold is None else clamp_detection_threshold(threshold)
+        if detector is None:
+            return []
+        try:
+            dets = detector.detect(frame, thr)
+            return dets if isinstance(dets, list) else []
+        except Exception as exc:
+            with self._lock:
+                self.infer_error = f"{type(exc).__name__}: {exc}"
+            return []
+
+
 class ParkingWebcamApp:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -185,6 +635,7 @@ class ParkingWebcamApp:
         self.root.geometry("1120x740")
         self.root.minsize(960, 640)
         self.root.configure(bg="#F3F4F6")
+        self._apply_window_icon()
 
         ensure_storage()
 
@@ -198,6 +649,11 @@ class ParkingWebcamApp:
         self.event_queue = queue.Queue()
         self.closing = False
 
+        # Nhan dien phuong tien (YOLOX-s COCO) - model duoc tai o thread nen
+        self.detection_enabled_var = tk.BooleanVar(value=True)
+        self.detection_threshold_var = tk.DoubleVar(value=DETECTION_CONF_DEFAULT)
+        self.detection_service = DetectionService()
+
         # Du lieu lich su anh
         self.entry_records = []  # [{"uid", "card_type", "time", "path"}]
         self.exit_records = []
@@ -205,6 +661,7 @@ class ParkingWebcamApp:
         self.exit_idx = -1
         self.parked_uids = set()
         self.test_counter = 1
+        self.history_load_error = None
 
         # Giu tham chieu anh Tkinter de khong bi garbage-collect
         self.tk_live_img = None
@@ -212,6 +669,7 @@ class ParkingWebcamApp:
         self.tk_exit_img = None
 
         self._build_ui()
+        self.detection_service.start()
         self._load_history()
         self._refresh_com_ports()
 
@@ -222,6 +680,25 @@ class ParkingWebcamApp:
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
     # ---------------- GIAO DIEN ----------------
+    def _apply_window_icon(self):
+        """Gan icon ung dung cho cua so (ico, fallback png); loi icon khong duoc chan app."""
+        self._icon_photo_ref = None
+        ico_path = resolve_icon_path(".ico")
+        try:
+            if os.path.exists(ico_path):
+                self.root.iconbitmap(default=ico_path)
+                return
+        except Exception:
+            pass
+        png_path = resolve_icon_path(".png")
+        try:
+            if os.path.exists(png_path):
+                photo = ImageTk.PhotoImage(Image.open(png_path))
+                self.root.iconphoto(True, photo)
+                self._icon_photo_ref = photo
+        except Exception:
+            pass
+
     def _build_ui(self):
         # 1. Thanh dieu khien tren cung
         top = tk.Frame(self.root, bg="#1F2937", padx=10, pady=8)
@@ -284,6 +761,12 @@ class ParkingWebcamApp:
             font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=8, cursor="hand2"
         ).pack(side=tk.RIGHT, padx=(4, 0))
 
+        self.btn_refresh = tk.Button(
+            top, text="Lam moi", command=self.refresh_all, bg="#4B5563", fg="white",
+            font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=10, cursor="hand2"
+        )
+        self.btn_refresh.pack(side=tk.RIGHT, padx=(4, 0))
+
         # Thanh trang thai nho
         self.status_var = tk.StringVar(value="San sang. Chua ket noi Arduino (co the bam Test VAO / Test RA).")
         status_bar = tk.Label(
@@ -308,6 +791,30 @@ class ParkingWebcamApp:
             font=("Segoe UI", 10, "bold")
         ).pack(anchor=tk.CENTER, pady=(0, 6))
 
+        # Thanh dieu khien nhan dien phuong tien (YOLOX-s COCO)
+        det_bar = tk.Frame(cam_card, bg="white")
+        det_bar.pack(fill=tk.X, pady=(0, 4))
+        tk.Checkbutton(
+            det_bar, text="Nhan dien phuong tien", variable=self.detection_enabled_var,
+            command=self._on_detection_toggle, bg="white", activebackground="white",
+            font=("Segoe UI", 9), cursor="hand2"
+        ).pack(side=tk.LEFT)
+        tk.Label(
+            det_bar, text="Nguong tin cay:", bg="white", fg="#374151", font=("Segoe UI", 9)
+        ).pack(side=tk.LEFT, padx=(12, 2))
+        self.detect_threshold_scale = tk.Scale(
+            det_bar, from_=DETECTION_CONF_MIN, to=DETECTION_CONF_MAX, resolution=0.05,
+            orient=tk.HORIZONTAL, length=130, showvalue=True,
+            variable=self.detection_threshold_var, command=self._on_threshold_change,
+            bg="white", highlightthickness=0, font=("Segoe UI", 8), cursor="hand2"
+        )
+        self.detect_threshold_scale.pack(side=tk.LEFT)
+        self.detect_summary_var = tk.StringVar(value="Nhan dien: dang tai mo hinh...")
+        tk.Label(
+            det_bar, textvariable=self.detect_summary_var, bg="white", fg="#111827",
+            font=("Segoe UI", 9, "bold")
+        ).pack(side=tk.LEFT, padx=(12, 0))
+
         self.live_canvas = tk.Label(cam_card, bg="#111827", text="Dang mo camera...", fg="#9CA3AF")
         self.live_canvas.pack(fill=tk.BOTH, expand=True)
 
@@ -321,9 +828,8 @@ class ParkingWebcamApp:
             header_in, text="ANH XE DI VAO", bg="white", fg="#059669",
             font=("Segoe UI", 10, "bold")
         ).pack(side=tk.LEFT)
-        tk.Button(
-            header_in, text="Mo thu muc", command=lambda: self._open_folder(DIR_ENTRY),
-            bg="#F3F4F6", fg="#374151", relief=tk.FLAT, font=("Segoe UI", 8), cursor="hand2"
+        tk.Label(
+            header_in, text="Bam < > de xem lai", bg="white", fg="#6B7280", font=("Segoe UI", 8)
         ).pack(side=tk.RIGHT)
 
         self.entry_img_label = tk.Label(
@@ -331,7 +837,7 @@ class ParkingWebcamApp:
         )
         self.entry_img_label.pack(fill=tk.BOTH, expand=True)
 
-        self.entry_info_var = tk.StringVar(value="Ma the: -  |  Loai: -  |  Gio vao: -")
+        self.entry_info_var = tk.StringVar(value=ENTRY_INFO_DEFAULT)
         tk.Label(
             entry_card, textvariable=self.entry_info_var, bg="white", fg="#111827",
             font=("Segoe UI", 9), pady=4
@@ -356,9 +862,8 @@ class ParkingWebcamApp:
             header_out, text="ANH XE DI RA", bg="white", fg="#D97706",
             font=("Segoe UI", 10, "bold")
         ).pack(side=tk.LEFT)
-        tk.Button(
-            header_out, text="Mo thu muc", command=lambda: self._open_folder(DIR_EXIT),
-            bg="#F3F4F6", fg="#374151", relief=tk.FLAT, font=("Segoe UI", 8), cursor="hand2"
+        tk.Label(
+            header_out, text="Bam < > de xem lai", bg="white", fg="#6B7280", font=("Segoe UI", 8)
         ).pack(side=tk.RIGHT)
 
         self.exit_img_label = tk.Label(
@@ -366,7 +871,7 @@ class ParkingWebcamApp:
         )
         self.exit_img_label.pack(fill=tk.BOTH, expand=True)
 
-        self.exit_info_var = tk.StringVar(value="Ma the: -  |  Loai: -  |  Gio ra: -")
+        self.exit_info_var = tk.StringVar(value=EXIT_INFO_DEFAULT)
         tk.Label(
             exit_card, textvariable=self.exit_info_var, bg="white", fg="#111827",
             font=("Segoe UI", 9), pady=4
@@ -380,6 +885,26 @@ class ParkingWebcamApp:
             side=tk.LEFT, expand=True
         )
         tk.Button(nav_out, text=">", width=4, command=lambda: self._step_exit(1)).pack(side=tk.RIGHT)
+
+    # ---------------- DIEU KHIEN NHAN DIEN ----------------
+    def _update_detection_ui(self, snapshot):
+        var = getattr(self, "detect_summary_var", None)
+        if var is not None:
+            var.set(summarize_detection_status(snapshot))
+
+    def _on_detection_toggle(self):
+        service = getattr(self, "detection_service", None)
+        enabled = bool(self.detection_enabled_var.get())
+        if service is not None:
+            service.set_enabled(enabled)
+            self._update_detection_ui(service.snapshot())
+        else:
+            self._update_detection_ui({"loaded": True, "enabled": enabled, "detections": []})
+
+    def _on_threshold_change(self, value):
+        service = getattr(self, "detection_service", None)
+        if service is not None:
+            service.set_threshold(value)
 
     # ---------------- QUAN LY CAMERA ----------------
     def _on_cam_mode_change(self, _event=None):
@@ -442,7 +967,18 @@ class ParkingWebcamApp:
                 with self.frame_lock:
                     self.current_frame = frame.copy()
 
-                self._render_cv_image(frame, self.live_canvas, target="live")
+                view_frame = frame
+                service = getattr(self, "detection_service", None)
+                if service is not None:
+                    service.submit_frame(frame)
+                    snap = service.snapshot()
+                    dets = snap.get("detections") or []
+                    cur_shape = _frame_shape(frame)
+                    res_shape = snap.get("shape")
+                    if dets and (res_shape is None or cur_shape is None or tuple(res_shape) == cur_shape):
+                        view_frame = draw_detections(frame.copy(), dets)
+                    self._update_detection_ui(snap)
+                self._render_cv_image(view_frame, self.live_canvas, target="live")
         if not self.closing:
             self.root.after(30, self._update_live_frame)
 
@@ -465,15 +1001,72 @@ class ParkingWebcamApp:
             self.tk_exit_img = photo
 
     # ---------------- KET NOI ARDUINO SERIAL ----------------
-    def _refresh_com_ports(self):
+    def _refresh_com_ports(self, announce_missing: bool = True):
         if not HAS_SERIAL:
             self.com_combo["values"] = []
-            self.status_var.set("Chua cai pyserial (chay: pip install pyserial). Van test duoc camera.")
+            if announce_missing:
+                self.status_var.set("Chua cai pyserial (chay: pip install pyserial). Van test duoc camera.")
             return
         ports = [p.device for p in serial.tools.list_ports.comports()]
         self.com_combo["values"] = ports
         if ports and not self.com_var.get():
             self.com_var.set(ports[0])
+
+    def refresh_all(self):
+        """Lam moi lich su anh, cong COM, trang thai nhan dien va so xe.
+
+        Khong mo lai camera, khong ngat ket noi Arduino dang hoat dong.
+        """
+        try:
+            history_ok = bool(self._load_history())
+        except Exception as exc:
+            self.history_load_error = f"{type(exc).__name__}: {exc}"
+            history_ok = False
+
+        com_note = ""
+        try:
+            self._refresh_com_ports(announce_missing=False)
+        except Exception as exc:
+            com_note = f" | Loi quet COM: {exc}"
+
+        service = getattr(self, "detection_service", None)
+        snapshot = None
+        if service is not None:
+            try:
+                snapshot = service.snapshot()
+            except Exception:
+                snapshot = None
+            self._update_detection_ui(snapshot)
+        model_state = summarize_detection_status(snapshot)
+
+        cam_on = bool(getattr(self, "cam_running", False) and getattr(self, "cap", None) is not None)
+        cam_mode_var = getattr(self, "cam_mode_var", None)
+        cam_mode = cam_mode_var.get() if cam_mode_var is not None else ""
+        if cam_on:
+            cam_state = f"Camera: dang bat ({cam_mode})" if cam_mode else "Camera: dang bat"
+        else:
+            cam_state = "Camera: chua bat"
+
+        if not HAS_SERIAL:
+            serial_state = "Arduino: chua cai pyserial"
+        elif getattr(self, "serial_running", False):
+            com_var = getattr(self, "com_var", None)
+            port = com_var.get() if com_var is not None else ""
+            serial_state = f"Arduino: da ket noi ({port})" if port else "Arduino: da ket noi"
+        else:
+            serial_state = "Arduino: chua ket noi"
+
+        if history_ok:
+            hist_state = f"{len(self.entry_records)} anh vao, {len(self.exit_records)} anh ra"
+        else:
+            hist_state = f"khong doc duoc CSV lich su ({getattr(self, 'history_load_error', '') or 'loi khong ro'})"
+        try:
+            self._update_slot_label()
+        except Exception:
+            pass
+        self.status_var.set(
+            f"Da lam moi - Lich su anh: {hist_state} | {cam_state} | {serial_state} | {model_state}{com_note}"
+        )
 
     def toggle_serial(self):
         if self.serial_running:
@@ -566,6 +1159,27 @@ class ParkingWebcamApp:
         folder = DIR_ENTRY if is_entry else DIR_EXIT
         event_name = "ENTRY" if is_entry else "EXIT"
 
+        # Nhan dien phuong tien truoc khi luu anh (neu dang bat va model san sang).
+        # Loi nhan dien khong chan viec luu anh / CSV.
+        vehicle_type, vehicle_confidence = "", ""
+        service = getattr(self, "detection_service", None)
+        if service is not None and getattr(service, "enabled", False):
+            try:
+                detections = service.detect_now(frame)
+            except Exception:
+                detections = []
+            if isinstance(detections, list) and detections:
+                try:
+                    best = max(detections, key=lambda d: float(d.get("score", 0.0)))
+                    vtype = str(best.get("label") or "")
+                    if vtype:
+                        vehicle_type = vtype
+                        vehicle_confidence = f"{float(best.get('score', 0.0)):.2f}"
+                        frame = draw_detections(frame.copy(), detections)
+                except (TypeError, ValueError, AttributeError):
+                    vehicle_type, vehicle_confidence = "", ""
+        vehicle_suffix = f" | Xe: {vehicle_type} ({vehicle_confidence})" if vehicle_type else ""
+
         os.makedirs(folder, exist_ok=True)
         image_path = build_unique_image_path(folder, tag, uid)
         filename = os.path.basename(image_path)
@@ -588,7 +1202,9 @@ class ParkingWebcamApp:
         try:
             ensure_csv_file(HISTORY_CSV)
             with open(HISTORY_CSV, "a", newline="", encoding="utf-8") as f:
-                csv.writer(f).writerow([event_name, uid, card_type, time_str, image_path])
+                csv.writer(f).writerow([
+                    event_name, uid, card_type, time_str, image_path, vehicle_type, vehicle_confidence
+                ])
         except OSError as exc:
             self.status_var.set(f"Da luu anh {filename} nhung khong ghi duoc lich su CSV: {exc}")
             return False
@@ -598,6 +1214,8 @@ class ParkingWebcamApp:
             "card_type": card_type,
             "time": time_str,
             "path": image_path,
+            "vehicle_type": vehicle_type,
+            "vehicle_confidence": vehicle_confidence,
         }
 
         if is_entry:
@@ -605,7 +1223,7 @@ class ParkingWebcamApp:
             self.entry_idx = len(self.entry_records) - 1
             self.parked_uids.add(uid)
             self._show_entry_record()
-            self.status_var.set(f"Da chup xe VAO - The {uid} ({card_type}) -> {filename}")
+            self.status_var.set(f"Da chup xe VAO - The {uid} ({card_type}) -> {filename}{vehicle_suffix}")
         else:
             self.exit_records.append(record)
             self.exit_idx = len(self.exit_records) - 1
@@ -617,9 +1235,13 @@ class ParkingWebcamApp:
             if matched_idx >= 0:
                 self.entry_idx = matched_idx
                 self._show_entry_record()
-                self.status_var.set(f"Da chup xe RA - The {uid} ({card_type}) | Da doi chieu anh luc VAO.")
+                self.status_var.set(
+                    f"Da chup xe RA - The {uid} ({card_type}){vehicle_suffix} | Da doi chieu anh luc VAO."
+                )
             else:
-                self.status_var.set(f"Da chup xe RA - The {uid} ({card_type}) | Chua tim thay anh luc VAO.")
+                self.status_var.set(
+                    f"Da chup xe RA - The {uid} ({card_type}){vehicle_suffix} | Chua tim thay anh luc VAO."
+                )
 
         self._update_slot_label()
         return True
@@ -630,9 +1252,46 @@ class ParkingWebcamApp:
                 return i
         return -1
 
-    def _load_history(self):
+    def _reset_history_state(self):
+        """Xoa trang thai lich su trong bo nho truoc khi doc lai CSV (tranh append trung)."""
+        self.entry_records = []
+        self.exit_records = []
+        self.entry_idx = -1
+        self.exit_idx = -1
+        self.parked_uids = set()
+
+    def _clear_history_panels(self):
+        """Dua 2 khung anh lich su ve trang thai trong (neu UI da duoc tao)."""
+        self.tk_entry_img = None
+        self.tk_exit_img = None
+        for prefix, info_default, empty_text in (
+            ("entry", ENTRY_INFO_DEFAULT, "Chua co anh xe vao"),
+            ("exit", EXIT_INFO_DEFAULT, "Chua co anh xe ra"),
+        ):
+            counter = getattr(self, f"{prefix}_counter_var", None)
+            if counter is not None:
+                counter.set("0 / 0")
+            info = getattr(self, f"{prefix}_info_var", None)
+            if info is not None:
+                info.set(info_default)
+            label = getattr(self, f"{prefix}_img_label", None)
+            if label is not None:
+                try:
+                    label.configure(image="", text=empty_text)
+                except Exception:
+                    pass
+
+    def _load_history(self) -> bool:
+        """Doc lai toan bo CSV lich su tu dau (khong append trung).
+
+        Tra ve True neu doc thanh cong (ke ca khi chua co file CSV).
+        """
+        self._reset_history_state()
+        self._clear_history_panels()
+        self.history_load_error = None
         if not os.path.exists(HISTORY_CSV):
-            return
+            self._update_slot_label()
+            return True
         try:
             with open(HISTORY_CSV, "r", newline="", encoding="utf-8-sig", errors="replace") as f:
                 reader = csv.DictReader(f)
@@ -645,6 +1304,8 @@ class ParkingWebcamApp:
                         "card_type": row.get("card_type") or "CHUA GAN",
                         "time": row.get("timestamp_str") or "",
                         "path": path,
+                        "vehicle_type": (row.get("vehicle_type") or "").strip(),
+                        "vehicle_confidence": (row.get("vehicle_confidence") or "").strip(),
                     }
                     if row.get("event") == "ENTRY":
                         self.entry_records.append(rec)
@@ -653,8 +1314,10 @@ class ParkingWebcamApp:
                         self.exit_records.append(rec)
                         self.parked_uids.discard(rec["uid"])
         except (OSError, csv.Error) as exc:
+            self.history_load_error = str(exc)
             self.status_var.set(f"Khong doc duoc lich su CSV: {exc}")
-            return
+            self._update_slot_label()
+            return False
 
         if self.entry_records:
             self.entry_idx = len(self.entry_records) - 1
@@ -663,7 +1326,7 @@ class ParkingWebcamApp:
             self.exit_idx = len(self.exit_records) - 1
             self.root.after(250, self._show_exit_record)
         self._update_slot_label()
-
+        return True
     def _update_slot_label(self):
         count = min(len(self.parked_uids), MAX_PARKING_SLOTS)
         self.slot_label.configure(text=f"Xe: {count}/{MAX_PARKING_SLOTS}")
@@ -678,7 +1341,8 @@ class ParkingWebcamApp:
         if frame is not None:
             self._render_cv_image(frame, self.entry_img_label, target="entry")
         self.entry_info_var.set(
-            f"Ma the: {rec['uid']}  |  Loai: {rec['card_type']}  |  Gio vao: {rec['time']}"
+            f"Ma the: {rec['uid']}  |  Loai: {rec['card_type']}  |  "
+            f"Phuong tien: {format_vehicle_info(rec)}  |  Gio vao: {rec['time']}"
         )
         self.entry_counter_var.set(f"{self.entry_idx + 1} / {len(self.entry_records)}")
 
@@ -691,7 +1355,8 @@ class ParkingWebcamApp:
         if frame is not None:
             self._render_cv_image(frame, self.exit_img_label, target="exit")
         self.exit_info_var.set(
-            f"Ma the: {rec['uid']}  |  Loai: {rec['card_type']}  |  Gio ra: {rec['time']}"
+            f"Ma the: {rec['uid']}  |  Loai: {rec['card_type']}  |  "
+            f"Phuong tien: {format_vehicle_info(rec)}  |  Gio ra: {rec['time']}"
         )
         self.exit_counter_var.set(f"{self.exit_idx + 1} / {len(self.exit_records)}")
 
@@ -707,23 +1372,18 @@ class ParkingWebcamApp:
         self.exit_idx = (self.exit_idx + delta) % len(self.exit_records)
         self._show_exit_record()
 
-    def _open_folder(self, folder_path: str):
-        os.makedirs(folder_path, exist_ok=True)
-        try:
-            if os.name == "nt":
-                os.startfile(folder_path)
-            else:
-                import subprocess
-                subprocess.Popen(["xdg-open", folder_path])
-        except Exception:
-            messagebox.showinfo("Thu muc anh", f"Anh duoc luu tai:\n{folder_path}")
-
     def on_close(self):
         if self.closing:
             return
         self.closing = True
         self.stop_camera()
         self._disconnect_serial()
+        service = getattr(self, "detection_service", None)
+        if service is not None:
+            try:
+                service.stop()
+            except Exception:
+                pass
         try:
             self.root.destroy()
         except tk.TclError:
