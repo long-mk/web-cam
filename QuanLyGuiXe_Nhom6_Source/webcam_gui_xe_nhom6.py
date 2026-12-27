@@ -1939,10 +1939,24 @@ class ParkingWebcamApp:
 
     # ---------------- CHUP ANH & LUU LICH SU ----------------
     def simulate_event(self, is_entry: bool):
-        demo_uids = ["A7FF5277", "6982010E", "F73F0012"]
-        uid = demo_uids[self.test_counter % len(demo_uids)]
+        """Nut demo: VAO them the dang ngoai bai (dem tang), RA lay the vua vao
+        gan nhat con trong bai (dem giam + doi chieu anh dung). The that tu Arduino
+        thi UID vao/ra cung mot ma nen khong anh huong logic dem."""
+        demo_uids = ["A7FF5277", "6982010E", "F73F0012", "ABCDEF01", "12345678"]
         if is_entry:
+            free = [u for u in demo_uids if u not in self.parked_uids]
+            pool = free or demo_uids
+            uid = pool[self.test_counter % len(pool)]
             self.test_counter += 1
+        else:
+            uid = None
+            for rec in reversed(self.entry_records):
+                rec_uid = rec.get("uid")
+                if rec_uid in self.parked_uids:
+                    uid = rec_uid
+                    break
+            if uid is None:
+                uid = demo_uids[self.test_counter % len(demo_uids)]
         time_str = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
         self._capture_and_save(is_entry=is_entry, uid=uid, time_str=time_str)
 

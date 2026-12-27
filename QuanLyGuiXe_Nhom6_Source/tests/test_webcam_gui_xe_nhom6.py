@@ -391,6 +391,34 @@ class WebcamAppTests(unittest.TestCase):
         self.assertEqual(Path(appmod.HISTORY_CSV).read_bytes(), before)
         self.assertEqual(app.entry_records, [])
 
+    def test_simulate_entry_then_exit_returns_slot_count_to_zero(self):
+        appmod.ensure_storage()
+        appmod.cv2.imwrite = write_fake_image
+        app = self.make_app()
+        app.test_counter = 1
+        with mock.patch.object(appmod, "datetime", FakeDatetime):
+            app.simulate_event(True)
+            self.assertEqual(len(app.parked_uids), 1)
+            parked_uid = next(iter(app.parked_uids))
+            app.simulate_event(False)
+            self.assertEqual(len(app.parked_uids), 0)  # RA phai tru dung the VAO
+            self.assertEqual(app.exit_records[0]["uid"], parked_uid)
+            # 2 vao -> 2 trong bai, 2 ra -> het
+            app.simulate_event(True)
+            app.simulate_event(True)
+            self.assertEqual(len(app.parked_uids), 2)
+            app.simulate_event(False)
+            app.simulate_event(False)
+            self.assertEqual(len(app.parked_uids), 0)
+            # VAO khong dung nap the da trong bai (dem tang deu dan)
+            seen = set()
+            for _ in range(3):
+                app.simulate_event(True)
+                seen.add(app.entry_records[-1]["uid"])
+            self.assertEqual(len(seen), 3)
+            self.assertEqual(len(app.parked_uids), 3)
+
+
     # ---------- Serial reader / dong app ----------
     def test_serial_reader_parses_event(self):
         app = self.make_app()
