@@ -19,6 +19,7 @@ Khong nhan dien bien so xe. Neu thieu model, app van chup anh va luu lich su.
 import csv
 import codecs
 import io
+import json
 import os
 import queue
 import shutil
@@ -70,6 +71,7 @@ DATA_DIR = _resolve_data_dir()
 DIR_ENTRY = os.path.join(DATA_DIR, "anh_vao")
 DIR_EXIT = os.path.join(DATA_DIR, "anh_ra")
 HISTORY_CSV = os.path.join(DATA_DIR, "lich_su_gui_xe.csv")
+CONFIG_JSON = os.path.join(DATA_DIR, "config.json")
 
 
 def resolve_icon_path(ext: str = ".ico") -> str:
@@ -83,10 +85,11 @@ def resolve_icon_path(ext: str = ".ico") -> str:
 BAUD_RATE = 9600
 MAX_PARKING_SLOTS = 20
 APP_VERSION = "1.0.0"
-CSV_HEADER = ["event", "uid", "card_type", "timestamp_str", "image_path", "vehicle_type", "vehicle_confidence"]
-# Header 5 cot cua ban cu (truoc khi them nhan dien phuong tien) - duoc migrate an toan
+CSV_HEADER = ["event", "uid", "card_type", "timestamp_str", "image_path", "vehicle_type", "vehicle_confidence", "zone_status"]
+# Header cua ban cu (5 cot, roi 7 cot truoc khi them chia vung chup) - duoc migrate an toan
 LEGACY_CSV_HEADERS = [
     ["event", "uid", "card_type", "timestamp_str", "image_path"],
+    ["event", "uid", "card_type", "timestamp_str", "image_path", "vehicle_type", "vehicle_confidence"],
 ]
 
 # --- NHAN DIEN PHUONG TIEN (YOLOX-s COCO, OpenCV Zoo) ---
@@ -157,6 +160,181 @@ def card_type_label_vi(card_type: str) -> str:
     """Doi loai the noi bo ('LUOT', ...) sang nhan tieng Viet co dau de hien thi."""
     raw = str(card_type or "").strip()
     return CARD_TYPE_VI.get(raw.upper(), raw)
+
+
+# ---------------- CHIA VUNG CHUP (ROI theo su kien ENTRY/EXIT) ----------------
+# Mot camera quay ca 2 lan cua mo hinh nen anh ENTRY/EXIT bi "lan" xe o con lan
+# kia. Vung chup cho phep khoanh vuong (normalized 0..1) cho tung loai su kien:
+# luc VAO chi cat + nhan dien trong Vung VAO, luc RA tuong ty Vung RA.
+ZONE_MIN_SIZE = 0.02  # vuong nho nhat duoc chap (ti le kich thuoc frame)
+ZONE_COLORS = {"entry": (0, 200, 0), "exit": (0, 0, 220)}  # BGR: VAO xanh la, RA do
+ZONE_LABELS = {"entry": "Vùng VÀO", "exit": "Vùng RA"}
+# Gia tri cot zone_status trong CSV
+ZONE_STATUS_NO_ZONE = "no_zone"
+ZONE_STATUS_IN = "in_zone"
+ZONE_STATUS_OUTSIDE = "outside"
+ZONE_STATUS_CROPPED = "cropped"
+
+
+def load_config(path: str = None) -> dict:
+    """Doc config.json; loi/missing -> dict rong (khong chan app)."""
+    path = path or CONFIG_JSON
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+    except (OSError, ValueError, UnicodeDecodeError):
+        pass
+    return {}
+
+
+def save_config(cfg: dict, path: str = None) -> bool:
+    """Ghi config.json nguyen tu (atomic replace); loi -> tra ve False."""
+    path = path or CONFIG_JSON
+    tmp_path = ""
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        tmp_path = _unique_path(path + ".tmp")
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, path)
+        return True
+    except (OSError, TypeError, ValueError):
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        return False
+
+
+def parse_zone(value):
+    """Chuyen 'x0,y0,x1,y1' (list/tuple/chuoi, 0..1) -> tuple chuan hoa hoac None.
+
+    Dao ngneu toa do nguoc va clamps ve [0,1]; vuong qua nho -> None.
+    """
+    if not value:
+        return None
+    if isinstance(value, (list, tuple)):
+        parts = list(value)
+    else:
+        parts = str(value).split(",")
+    if len(parts) != 4:
+        return None
+    try:
+        x0, y0, x1, y1 = (float(p) for p in parts)
+    except (TypeError, ValueError):
+        return None
+    x0 = min(max(x0, 0.0), 1.0)
+    x1 = min(max(x1, 0.0), 1.0)
+    y0 = min(max(y0, 0.0), 1.0)
+    y1 = min(max(y1, 0.0), 1.0)
+    if x0 > x1:
+        x0, x1 = x1, x0
+    if y0 > y1:
+        y0, y1 = y1, y0
+    if (x1 - x0) < ZONE_MIN_SIZE or (y1 - y0) < ZONE_MIN_SIZE:
+        return None
+    return (round(x0, 4), round(y0, 4), round(x1, 4), round(y1, 4))
+
+
+def zone_to_pixels(zone, frame_w: int, frame_h: int):
+    """Vung normalized (0..1) -> hcn pixel (x0,y0,x1,y1) trong frame, da kep bien."""
+    x0, y0, x1, y1 = zone
+    px0 = max(0, min(max(frame_w - 1, 0), int(round(x0 * frame_w))))
+    py0 = max(0, min(max(frame_h - 1, 0), int(round(y0 * frame_h))))
+    px1 = max(px0 + 1, min(frame_w, int(round(x1 * frame_w))))
+    py1 = max(py0 + 1, min(frame_h, int(round(y1 * frame_h))))
+    return (px0, py0, px1, py1)
+
+
+def detection_center_in_zone(det, pxrect) -> bool:
+    """Tam box detection (toa do pixel frame goc) nam trong vung pxrect?"""
+    try:
+        x, y, w, h = det["box"]
+    except (KeyError, TypeError, ValueError):
+        return False
+    try:
+        cx = float(x) + float(w) / 2.0
+        cy = float(y) + float(h) / 2.0
+    except (TypeError, ValueError):
+        return False
+    px0, py0, px1, py1 = pxrect
+    return px0 <= cx <= px1 and py0 <= cy <= py1
+
+
+def crop_to_zone(frame, pxrect):
+    """Cat frame theo hcn pixel, an toan bien; tra ve ban roi (copy)."""
+    h, w = frame.shape[:2]
+    x0, y0, x1, y1 = pxrect
+    x0 = max(0, min(w - 1, int(x0)))
+    y0 = max(0, min(h - 1, int(y0)))
+    x1 = max(x0 + 1, min(w, int(x1)))
+    y1 = max(y0 + 1, min(h, int(y1)))
+    return frame[y0:y1, x0:x1].copy()
+
+
+def shift_boxes_to_crop(detections, pxrect):
+    """Tinh tien + clip box tu toa do frame goc sang toa do anh crop (de ve len crop).
+
+    pxrect = (x0, y0, x1, y1) cua vung trong frame goc. Box khong giao vung -> bi loai.
+    """
+    x_off, y_off = int(pxrect[0]), int(pxrect[1])
+    px0, py0, px1, py1 = int(pxrect[0]), int(pxrect[1]), int(pxrect[2]), int(pxrect[3])
+    out = []
+    for det in detections or []:
+        try:
+            x, y, w, h = det["box"]
+            x, y, w, h = int(x), int(y), int(w), int(h)
+        except (KeyError, TypeError, ValueError):
+            continue
+        ix0, iy0 = max(x, px0), max(y, py0)
+        ix1, iy1 = min(x + w, px1), min(y + h, py1)
+        nw, nh = ix1 - ix0, iy1 - iy0
+        if nw <= 1 or nh <= 1:
+            continue
+        d2 = dict(det)
+        d2["box"] = (ix0 - x_off, iy0 - y_off, nw, nh)
+        out.append(d2)
+    return out
+
+
+def draw_zone_rect(frame, pxrect, color, thickness: int = 2, label: str = None):
+    """Ve khung vung (va nhan) len frame; tra ve chinh frame."""
+    if frame is None:
+        return frame
+    x0, y0, x1, y1 = [int(v) for v in pxrect]
+    try:
+        cv2.rectangle(frame, (x0, y0), (x1, y1), color, thickness)
+    except Exception:
+        return frame
+    if label:
+        ty = y0 - 6 if y0 - 6 > 16 else y0 + 18
+        try:
+            cv2.putText(frame, label, (x0 + 2, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(frame, label, (x0 + 2, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 1, cv2.LINE_AA)
+        except Exception:
+            pass
+    return frame
+
+
+def draw_caption(frame, line1: str, line2: str = ""):
+    """Ve chu thich (UID / gio / huong) gan day du o day tren moi cua anh crop."""
+    if frame is None:
+        return frame
+    h, w = frame.shape[:2]
+    y1 = h - 10
+    y2 = h - 30
+    if line2:
+        for (txt, yy) in ((line2, y2), (line1, y1)):
+            cv2.putText(frame, txt, (8, yy), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(frame, txt, (8, yy), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
+    else:
+        cv2.putText(frame, line1, (8, y1), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(frame, line1, (8, y1), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
+    return frame
 
 
 def _unique_path(path: str) -> str:
@@ -900,8 +1078,23 @@ class ParkingWebcamApp:
         self.event_queue = queue.Queue()
         self.closing = False
 
+        # Cau hinh vung chup + tuy chon (doc tu config.json, luu lai khi doi)
+        self.config = load_config()
+        cfg_zones = self.config.get("zones")
+        if not isinstance(cfg_zones, dict):
+            cfg_zones = {}
+        self._zones = {
+            "entry": parse_zone(cfg_zones.get("entry")),
+            "exit": parse_zone(cfg_zones.get("exit")),
+        }
+        self.zone_edit_mode = False
+        self._zone_drag_start = None
+        self._zone_drag_current = None
+        self._live_disp = None  # (x, y, w, h) anh live gan nhat tren canvas
+
         # Nhan dien phuong tien (YOLOX-s COCO) - model duoc tai o thread nen
-        self.mirror_enabled_var = tk.BooleanVar(value=False)
+        self.mirror_enabled_var = tk.BooleanVar(value=bool(self.config.get("mirror_enabled", False)))
+        self.save_panorama_var = tk.BooleanVar(value=bool(self.config.get("save_panorama", False)))
         self.detection_enabled_var = tk.BooleanVar(value=True)
         self.detection_threshold_var = tk.DoubleVar(value=DETECTION_CONF_DEFAULT)
         self.detection_service = DetectionService()
@@ -1073,8 +1266,41 @@ class ParkingWebcamApp:
             font=("Segoe UI", 9, "bold")
         ).pack(side=tk.LEFT, padx=(12, 0))
 
+        # Thanh dieu khien chia vung chup (ROI)
+        zone_bar = tk.Frame(cam_card, bg="white")
+        zone_bar.pack(fill=tk.X, pady=(0, 4))
+        self.btn_zone = tk.Button(
+            zone_bar, text="Vùng chụp", command=self._toggle_zone_edit,
+            bg="#7C3AED", fg="white", font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=10, cursor="hand2"
+        )
+        self.btn_zone.pack(side=tk.LEFT)
+        self.zone_target_var = tk.StringVar(value="entry")
+        self._zone_radio_entry = tk.Radiobutton(
+            zone_bar, text="Vùng VÀO", variable=self.zone_target_var, value="entry",
+            bg="white", activebackground="white", font=("Segoe UI", 9), cursor="hand2"
+        )
+        self._zone_radio_entry.pack(side=tk.LEFT, padx=(10, 0))
+        self._zone_radio_exit = tk.Radiobutton(
+            zone_bar, text="Vùng RA", variable=self.zone_target_var, value="exit",
+            bg="white", activebackground="white", font=("Segoe UI", 9), cursor="hand2"
+        )
+        self._zone_radio_exit.pack(side=tk.LEFT, padx=(4, 0))
+        tk.Checkbutton(
+            zone_bar, text="Lưu kèm ảnh toàn cảnh", variable=self.save_panorama_var,
+            command=self._on_save_panorama_toggle, bg="white", activebackground="white",
+            font=("Segoe UI", 9), cursor="hand2"
+        ).pack(side=tk.LEFT, padx=(14, 0))
+        self.zone_hint_var = tk.StringVar(value="Bấm 'Vùng chụp' để khoanh vùng vào/ra trên camera.")
+        tk.Label(
+            zone_bar, textvariable=self.zone_hint_var, bg="white", fg="#6B7280", font=("Segoe UI", 9)
+        ).pack(side=tk.LEFT, padx=(12, 0))
+
         self.live_canvas = tk.Label(cam_card, bg="#111827", text="Đang mở camera...", fg="#9CA3AF")
         self.live_canvas.pack(fill=tk.BOTH, expand=True)
+        self.live_canvas.bind("<ButtonPress-1>", self._on_zone_press)
+        self.live_canvas.bind("<B1-Motion>", self._on_zone_drag)
+        self.live_canvas.bind("<ButtonRelease-1>", self._on_zone_release)
+        self.live_canvas.bind("<ButtonPress-3>", self._on_zone_clear)
 
         # PHAN 2: DUOI TRAI - XE DI VAO
         entry_card = tk.Frame(main, bg="white", bd=1, relief=tk.SOLID, padx=10, pady=8)
@@ -1177,6 +1403,7 @@ class ParkingWebcamApp:
 
     def _on_mirror_toggle(self):
         enabled = bool(self.mirror_enabled_var.get())
+        self._persist_config()
         self.status_var.set(
             "Đã bật lật ngang ảnh camera." if enabled else "Đã tắt lật ngang ảnh camera."
         )
@@ -1185,6 +1412,137 @@ class ParkingWebcamApp:
         service = getattr(self, "detection_service", None)
         if service is not None:
             service.set_threshold(value)
+
+    # ---------------- CHIA VUNG CHUP ----------------
+    def _persist_config(self):
+        """Ghi zones + save_panorama + mirror_enabled ra config.json (best-effort)."""
+        cfg = self.config if isinstance(self.config, dict) else {}
+        cfg["zones"] = {k: (list(v) if v else "") for k, v in self._zones.items()}
+        try:
+            cfg["save_panorama"] = bool(self.save_panorama_var.get())
+            cfg["mirror_enabled"] = bool(self.mirror_enabled_var.get())
+        except Exception:
+            pass
+        self.config = cfg
+        save_config(cfg)
+
+    def _toggle_zone_edit(self):
+        self.zone_edit_mode = not self.zone_edit_mode
+        if self.zone_edit_mode:
+            self.btn_zone.configure(text="Xong", bg="#059669")
+            self.zone_hint_var.set("Kéo chuột để vẽ vùng đang chọn · Chuột phải để xoá vùng.")
+            self.status_var.set("Chế độ vẽ vùng: kéo chuột trên camera để khoanh Vùng VÀO / Vùng RA.")
+        else:
+            self._zone_drag_start = None
+            self._zone_drag_current = None
+            self.btn_zone.configure(text="Vùng chụp", bg="#7C3AED")
+            self.zone_hint_var.set("Bấm 'Vùng chụp' để khoanh vùng vào/ra trên camera.")
+            self.status_var.set("Đã tắt chế độ vẽ vùng.")
+        self._persist_config()
+
+    def _on_save_panorama_toggle(self):
+        self._persist_config()
+        self.status_var.set(
+            "Sẽ lưu kèm ảnh toàn cảnh cả frame." if self.save_panorama_var.get()
+            else "Chỉ lưu ảnh cắt theo vùng."
+        )
+
+    def _canvas_to_norm(self, cx: int, cy: int):
+        """Toa do chuot tren live_canvas -> normalized (0..1) theo anh live dang ve."""
+        rect = getattr(self, "_live_disp", None)
+        if not rect:
+            return None
+        dx, dy, dw, dh = rect
+        if dw <= 0 or dh <= 0:
+            return None
+        nx = (cx - dx) / float(dw)
+        ny = (cy - dy) / float(dh)
+        return (min(max(nx, 0.0), 1.0), min(max(ny, 0.0), 1.0))
+
+    def _on_zone_press(self, event):
+        if not getattr(self, "zone_edit_mode", False):
+            return
+        norm = self._canvas_to_norm(event.x, event.y)
+        if norm is None:
+            return
+        self._zone_drag_start = norm
+        self._zone_drag_current = norm
+
+    def _on_zone_drag(self, event):
+        if not getattr(self, "zone_edit_mode", False) or self._zone_drag_start is None:
+            return
+        norm = self._canvas_to_norm(event.x, event.y)
+        if norm is not None:
+            self._zone_drag_current = norm
+
+    def _on_zone_release(self, event):
+        if not getattr(self, "zone_edit_mode", False) or self._zone_drag_start is None:
+            return
+        norm = self._canvas_to_norm(event.x, event.y)
+        start = self._zone_drag_start
+        self._zone_drag_start = None
+        self._zone_drag_current = None
+        if norm is None:
+            return
+        zone = parse_zone((start[0], start[1], norm[0], norm[1]))
+        target = self.zone_target_var.get() if hasattr(self, "zone_target_var") else "entry"
+        if zone:
+            self._zones[target] = zone
+            self._persist_config()
+            name_vi = "VÀO" if target == "entry" else "RA"
+            self.status_var.set(f"Đã lưu Vùng {name_vi}. Bấm 'Xong' để thoát chế độ vẽ.")
+
+    def _on_zone_clear(self, event):
+        if not getattr(self, "zone_edit_mode", False):
+            return
+        target = self.zone_target_var.get() if hasattr(self, "zone_target_var") else "entry"
+        if self._zones.get(target):
+            self._zones[target] = None
+            self._persist_config()
+            name_vi = "VÀO" if target == "entry" else "RA"
+            self.status_var.set(f"Đã xoá Vùng {name_vi}.")
+
+    def _get_zone(self, is_entry: bool):
+        """Lay vung normalized cho su kien; None neu chua ve."""
+        return self._zones.get("entry" if is_entry else "exit") if getattr(self, "_zones", None) else None
+
+    def _save_panorama_enabled(self) -> bool:
+        var = getattr(self, "save_panorama_var", None)
+        try:
+            return bool(var.get()) if var is not None else False
+        except Exception:
+            return False
+
+    def _draw_zones_on_frame(self, frame):
+        """Ve khung 2 vung len ban copy frame de hien live view (khong ghi len current_frame)."""
+        if frame is None:
+            return frame
+        zones = getattr(self, "_zones", None)
+        if not zones:
+            return frame
+        shape = _frame_shape(frame)
+        if not shape:
+            return frame
+        fh, fw = shape
+        out = frame.copy() if hasattr(frame, "copy") else frame
+        for key in ("entry", "exit"):
+            zone = zones.get(key)
+            if not zone:
+                continue
+            px = zone_to_pixels(zone, fw, fh)
+            is_target = (
+                getattr(self, "zone_edit_mode", False)
+                and getattr(self, "zone_target_var", None) is not None
+                and self.zone_target_var.get() == key
+            )
+            draw_zone_rect(out, px, ZONE_COLORS[key], 3 if is_target else 2, ZONE_LABELS[key])
+        if getattr(self, "zone_edit_mode", False) and self._zone_drag_start and self._zone_drag_current:
+            a = self._zone_drag_start
+            b = self._zone_drag_current
+            px = zone_to_pixels(parse_zone((a[0], a[1], b[0], b[1])) or (min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])), fw, fh)
+            key = self.zone_target_var.get() if hasattr(self, "zone_target_var") else "entry"
+            draw_zone_rect(out, px, ZONE_COLORS.get(key, (255, 255, 255)), 2, "đang vẽ…")
+        return out
 
     # ---------------- QUAN LY CAMERA ----------------
     def _on_cam_mode_change(self, _event=None):
@@ -1378,6 +1736,16 @@ class ParkingWebcamApp:
                     if dets and (res_shape is None or cur_shape is None or tuple(res_shape) == cur_shape):
                         view_frame = draw_detections(frame.copy(), dets)
                     self._update_detection_ui(det_snap)
+                # Ve khung vung chup len ban copy (khong ghi len current_frame dung cho capture)
+                zones = getattr(self, "_zones", None)
+                has_zone = bool(zones and (zones.get("entry") or zones.get("exit")))
+                drawing = bool(
+                    getattr(self, "zone_edit_mode", False)
+                    and getattr(self, "_zone_drag_start", None)
+                    and getattr(self, "_zone_drag_current", None)
+                )
+                if has_zone or drawing:
+                    view_frame = self._draw_zones_on_frame(view_frame)
                 self._render_cv_image(view_frame, self.live_canvas, target="live")
                 if getattr(self, "_cam_ui_state", None) != CAMERA_STATE_STREAMING:
                     self._set_camera_button(running=True)
@@ -1403,6 +1771,15 @@ class ParkingWebcamApp:
         label.configure(image=photo, text="")
         if target == "live":
             self.tk_live_img = photo
+            try:
+                disp_w, disp_h = img.size
+                lw = max(label.winfo_width(), disp_w)
+                lh = max(label.winfo_height(), disp_h)
+                self._live_disp = (
+                    max(0, (lw - disp_w) // 2), max(0, (lh - disp_h) // 2), disp_w, disp_h
+                )
+            except (AttributeError, ValueError):
+                self._live_disp = None
         elif target == "entry":
             self.tk_entry_img = photo
         else:
@@ -1582,25 +1959,69 @@ class ParkingWebcamApp:
         folder = DIR_ENTRY if is_entry else DIR_EXIT
         event_name = "ENTRY" if is_entry else "EXIT"
 
+        # Vung chup cho loai su kien nay (ENTRY -> vung vao, EXIT -> vung ra)
+        zone = self._get_zone(is_entry)
+        pxrect = None
+        frame_shape = _frame_shape(frame)
+        if zone and frame_shape:
+            fh, fw = frame_shape
+            pxrect = zone_to_pixels(zone, fw, fh)
+
         # Nhan dien phuong tien truoc khi luu anh (neu dang bat va model san sang).
-        # Loi nhan dien khong chan viec luu anh / CSV.
+        # Loi nhan dien khong chan viec luu anh / CSV. Co vung -> chi tinh xe trong vung.
         vehicle_type, vehicle_confidence = "", ""
+        detections = []
         service = getattr(self, "detection_service", None)
-        if service is not None and getattr(service, "enabled", False):
+        detect_active = service is not None and getattr(service, "enabled", False)
+        if detect_active:
             try:
                 detections = service.detect_now(frame)
             except Exception:
                 detections = []
-            if isinstance(detections, list) and detections:
-                try:
-                    best = max(detections, key=lambda d: float(d.get("score", 0.0)))
-                    vtype = str(best.get("label") or "")
-                    if vtype:
-                        vehicle_type = vtype
-                        vehicle_confidence = f"{float(best.get('score', 0.0)):.2f}"
-                        frame = draw_detections(frame.copy(), detections)
-                except (TypeError, ValueError, AttributeError):
-                    vehicle_type, vehicle_confidence = "", ""
+            if not isinstance(detections, list):
+                detections = []
+        detections_in = (
+            [d for d in detections if detection_center_in_zone(d, pxrect)]
+            if pxrect is not None else detections
+        )
+        if detections_in:
+            try:
+                best = max(detections_in, key=lambda d: float(d.get("score", 0.0)))
+                vtype = str(best.get("label") or "")
+                if vtype:
+                    vehicle_type = vtype
+                    vehicle_confidence = f"{float(best.get('score', 0.0)):.2f}"
+            except (TypeError, ValueError, AttributeError):
+                vehicle_type, vehicle_confidence = "", ""
+
+        if pxrect is None:
+            zone_status = ZONE_STATUS_NO_ZONE
+        elif detect_active:
+            zone_status = ZONE_STATUS_IN if detections_in else ZONE_STATUS_OUTSIDE
+        else:
+            zone_status = ZONE_STATUS_CROPPED
+
+        # Ve box nhan dien len ban day du (dung cho anh toan canh hoac anh chinh khi khong cat vung)
+        frame_full = draw_detections(frame.copy(), detections) if (detect_active and detections) else frame
+
+        # Anh chinh: crop theo vung (neu co) + box trong vung + chu thich; khong co vung -> ca frame
+        if pxrect is not None:
+            crop_boxes = shift_boxes_to_crop(detections_in, pxrect)
+            crop_frame = crop_to_zone(frame_full, pxrect)
+            if crop_boxes:
+                crop_frame = draw_detections(crop_frame, crop_boxes)
+            zcolor = ZONE_COLORS["entry" if is_entry else "exit"]
+            draw_zone_rect(crop_frame, (0, 0, max(1, pxrect[2] - pxrect[0] - 1), max(1, pxrect[3] - pxrect[1] - 1)), zcolor, 2)
+            direction_vi = "VÀO" if is_entry else "RA"
+            crop_frame = draw_caption(
+                crop_frame,
+                f"UID {uid} | {card_type_label_vi(card_type)} | {direction_vi}",
+                time_str,
+            )
+            primary_image = crop_frame
+        else:
+            primary_image = frame_full
+
         vehicle_suffix = (
             f" | Xe: {vehicle_label_vi(vehicle_type)} ({vehicle_confidence})" if vehicle_type else ""
         )
@@ -1609,7 +2030,7 @@ class ParkingWebcamApp:
         image_path = build_unique_image_path(folder, tag, uid)
         filename = os.path.basename(image_path)
         try:
-            saved = bool(cv2.imwrite(image_path, frame))
+            saved = bool(cv2.imwrite(image_path, primary_image))
         except Exception:
             saved = False
         if not saved:
@@ -1624,11 +2045,26 @@ class ParkingWebcamApp:
             )
             return False
 
+        # Anh toan canh tuy chon: ca frame + khung vung + box (giup doi chieu boi canh)
+        panorama_path = ""
+        if pxrect is not None and self._save_panorama_enabled():
+            zkey = "entry" if is_entry else "exit"
+            pano = draw_zone_rect(
+                frame_full.copy(), pxrect, ZONE_COLORS[zkey], 2, ZONE_LABELS[zkey]
+            )
+            pano_path = build_unique_image_path(folder, f"{tag}_FULL", uid)
+            try:
+                if cv2.imwrite(pano_path, pano):
+                    panorama_path = pano_path
+            except Exception:
+                panorama_path = ""
+
         try:
             ensure_csv_file(HISTORY_CSV)
             with open(HISTORY_CSV, "a", newline="", encoding="utf-8") as f:
                 csv.writer(f).writerow([
-                    event_name, uid, card_type, time_str, image_path, vehicle_type, vehicle_confidence
+                    event_name, uid, card_type, time_str, image_path,
+                    vehicle_type, vehicle_confidence, zone_status
                 ])
         except OSError as exc:
             self.status_var.set(f"Đã lưu ảnh {filename} nhưng không ghi được lịch sử CSV: {exc}")
@@ -1641,6 +2077,8 @@ class ParkingWebcamApp:
             "path": image_path,
             "vehicle_type": vehicle_type,
             "vehicle_confidence": vehicle_confidence,
+            "zone_status": zone_status,
+            "panorama_path": panorama_path,
         }
 
         if is_entry:
@@ -1738,6 +2176,7 @@ class ParkingWebcamApp:
                         "path": path,
                         "vehicle_type": (row.get("vehicle_type") or "").strip(),
                         "vehicle_confidence": (row.get("vehicle_confidence") or "").strip(),
+                        "zone_status": (row.get("zone_status") or "").strip(),
                     }
                     if row.get("event") == "ENTRY":
                         self.entry_records.append(rec)

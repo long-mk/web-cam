@@ -578,8 +578,8 @@ class WebcamAppTests(unittest.TestCase):
         with open(appmod.HISTORY_CSV, "r", newline="", encoding="utf-8-sig") as f:
             rows = list(csv.reader(f))
         self.assertEqual(rows[0], appmod.CSV_HEADER)
-        self.assertEqual(len(rows[0]), 7)
-        self.assertEqual(rows[1][5:], ["car", "0.87"])
+        self.assertEqual(len(rows[0]), 8)
+        self.assertEqual(rows[1][5:], ["car", "0.87", "no_zone"])
 
         # Tat nhan dien -> khong chay detect, cot phuong tien de trong
         app2 = self.make_app()
@@ -591,7 +591,7 @@ class WebcamAppTests(unittest.TestCase):
         self.assertEqual(app2.exit_records[0]["vehicle_type"], "")
         with open(appmod.HISTORY_CSV, "r", newline="", encoding="utf-8-sig") as f:
             rows = list(csv.reader(f))
-        self.assertEqual(rows[2][5:], ["", ""])
+        self.assertEqual(rows[2][5:], ["", "", "no_zone"])
         raw = Path(appmod.HISTORY_CSV).read_bytes()
         self.assertEqual(raw.count(BOM), 1)
 
@@ -613,7 +613,7 @@ class WebcamAppTests(unittest.TestCase):
         self.assertTrue(os.path.exists(app.entry_records[0]["path"]))
         with open(appmod.HISTORY_CSV, "r", newline="", encoding="utf-8-sig") as f:
             rows = list(csv.reader(f))
-        self.assertEqual(rows[1][5:], ["", ""])
+        self.assertEqual(rows[1][5:], ["", "", "no_zone"])
 
     def test_legacy_csv_migrates_header_and_loads_old_rows(self):
         csv_dir = os.path.join(self.tmp.name, "legacy")
@@ -652,7 +652,7 @@ class WebcamAppTests(unittest.TestCase):
         self.assertEqual(app.entry_records[0]["vehicle_confidence"], "")
         self.assertEqual(appmod.format_vehicle_info(app.entry_records[0]), "-")
 
-        # Ghi them sau khi migrate: 7 cot, khong chen BOM, du lieu cu con nguyen
+        # Ghi them sau khi migrate: 8 cot, khong chen BOM, du lieu cu con nguyen
         appmod.cv2.imwrite = write_fake_image
         with mock.patch.object(appmod, "datetime", FakeDatetime):
             self.assertTrue(app._capture_and_save(True, "6982010E", "02/01/2026 03:04:05"))
@@ -663,7 +663,7 @@ class WebcamAppTests(unittest.TestCase):
             rows = list(csv.reader(f))
         self.assertEqual(len(rows), 4)
         self.assertEqual(rows[1][:5], ["ENTRY", "A7FF5277", "LUOT", "01/01/2026 00:00:00", img])
-        self.assertEqual(rows[3][5:], ["", ""])
+        self.assertEqual(rows[3][5:], ["", "", "no_zone"])
 
     def test_detection_service_model_load_failure_is_graceful(self):
         service = appmod.DetectionService(model_path=os.path.join(self.tmp.name, "missing.onnx"))
@@ -1300,7 +1300,10 @@ class WebcamAppTests(unittest.TestCase):
             self.skipTest("numpy khong co san")
         source = APP_PATH.read_text(encoding="utf-8")
         tree = ast.parse(source)
-        self.assertIn("self.mirror_enabled_var = tk.BooleanVar(value=False)", source)
+        self.assertIn(
+            "self.mirror_enabled_var = tk.BooleanVar(value=bool(self.config.get(\"mirror_enabled\", False)))",
+            source,
+        )
         mirror_wired = False
         for node in ast.walk(tree):
             if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
@@ -1614,7 +1617,7 @@ class WebcamAppTests(unittest.TestCase):
         self.assertEqual(appmod.get_card_type("UNKNOWN"), "CHUA GAN")
         self.assertEqual(
             appmod.CSV_HEADER,
-            ["event", "uid", "card_type", "timestamp_str", "image_path", "vehicle_type", "vehicle_confidence"],
+            ["event", "uid", "card_type", "timestamp_str", "image_path", "vehicle_type", "vehicle_confidence", "zone_status"],
         )
 
         appmod.ensure_storage()
@@ -2032,6 +2035,197 @@ class WebcamAppTests(unittest.TestCase):
         self.assertIn("prodvers=(1, 0, 0, 0)", vinfo)
         self.assertIn("'FileVersion', '1.0.0.0'", vinfo)
         self.assertIn("'ProductVersion', '1.0.0'", vinfo)
+
+    # ---------- CHIA VUNG CHUP (ROI) ----------
+    def test_csv_header_has_zone_status(self):
+        self.assertEqual(appmod.CSV_HEADER[-1], "zone_status")
+        # Header cu 7 cot nam trong danh sach migrate de duoc nang cap an toan
+        self.assertIn(
+            ["event", "uid", "card_type", "timestamp_str", "image_path", "vehicle_type", "vehicle_confidence"],
+            appmod.LEGACY_CSV_HEADERS,
+        )
+
+    def test_parse_zone_normalize_clamp_swap_and_reject(self):
+        self.assertEqual(appmod.parse_zone((0.8, 0.2, 0.2, 0.6)), (0.2, 0.2, 0.8, 0.6))  # dao ng -> swap
+        self.assertEqual(appmod.parse_zone((1.5, -0.5, 0.5, 0.5)), (0.5, 0.0, 1.0, 0.5))  # clamp + swap
+        self.assertEqual(appmod.parse_zone("0.0,0.0,0.5,0.5"), (0.0, 0.0, 0.5, 0.5))  # chuoi
+        self.assertIsNone(appmod.parse_zone("0.1,0.1,0.105,0.9"))  # ngang < 0.02 -> reject
+        self.assertIsNone(appmod.parse_zone((0.1, 0.1, 0.9, 0.11)))  # doc < 0.02 -> reject
+        self.assertIsNone(appmod.parse_zone(""))
+        self.assertIsNone(appmod.parse_zone(None))
+        self.assertIsNone(appmod.parse_zone("a,b,c,d"))
+        self.assertIsNone(appmod.parse_zone((0.1, 0.1, 0.5)))  # khong du 4 gia tri
+
+    @unittest.skipUnless(appmod.np is not None, "can numpy cho frame that")
+    def test_zone_geometry_helpers(self):
+        np = appmod.np
+        self.assertEqual(appmod.zone_to_pixels((0.0, 0.0, 0.5, 1.0), 200, 100), (0, 0, 100, 100))
+        self.assertEqual(appmod.zone_to_pixels((0.0, 0.0, 1.0, 1.0), 200, 100), (0, 0, 200, 100))
+        px = (0, 0, 100, 100)
+        self.assertTrue(appmod.detection_center_in_zone({"box": (10, 10, 20, 20)}, px))  # tam (20,20)
+        self.assertFalse(appmod.detection_center_in_zone({"box": (150, 20, 20, 20)}, px))  # tam ngoai vung
+        self.assertFalse(appmod.detection_center_in_zone({"box": "bad"}, px))
+        self.assertFalse(appmod.detection_center_in_zone({}, px))
+        frame = np.arange(100 * 200 * 3, dtype=np.uint8).reshape(100, 200, 3)
+        self.assertEqual(appmod.crop_to_zone(frame, (0, 0, 100, 100)).shape, (100, 100, 3))
+        shifted = appmod.shift_boxes_to_crop([{"box": (10, 20, 30, 40), "label": "car"}], (10, 20, 110, 120))
+        self.assertEqual(shifted[0]["box"], (0, 0, 30, 40))
+        # box hoan toan ngoai crop -> bi loai
+        self.assertEqual(appmod.shift_boxes_to_crop([{"box": (500, 500, 10, 10)}], (10, 20, 110, 120)), [])
+
+    def test_config_roundtrip_missing_and_corrupt(self):
+        cfg_path = os.path.join(self.tmp.name, "config.json")
+        self.assertEqual(appmod.load_config(cfg_path), {})  # chua ton tai
+        self.assertTrue(appmod.save_config({"zones": {"entry": [0, 0, 1, 1]}, "save_panorama": True}, cfg_path))
+        loaded = appmod.load_config(cfg_path)
+        self.assertTrue(loaded["save_panorama"])
+        self.assertEqual(loaded["zones"]["entry"], [0, 0, 1, 1])
+        Path(cfg_path).write_text("{ khong phai json", encoding="utf-8")
+        self.assertEqual(appmod.load_config(cfg_path), {})  # loi -> {}, khong nem exception
+
+    def test_persist_config_writes_zones_and_flags(self):
+        app = self.make_app()
+        cfg_path = os.path.join(self.tmp.name, "config.json")
+        self.addCleanup(setattr, appmod, "CONFIG_JSON", appmod.CONFIG_JSON)
+        appmod.CONFIG_JSON = cfg_path
+        app.config = {}
+        app._zones = {"entry": (0.1, 0.2, 0.6, 0.9), "exit": None}
+        app.save_panorama_var = types.SimpleNamespace(get=lambda: True)
+        app.mirror_enabled_var = types.SimpleNamespace(get=lambda: True)
+        app._persist_config()
+        saved = appmod.load_config(cfg_path)
+        self.assertEqual(tuple(saved["zones"]["entry"]), (0.1, 0.2, 0.6, 0.9))
+        self.assertEqual(saved["zones"]["exit"], "")
+        self.assertTrue(saved["save_panorama"])
+        self.assertTrue(saved["mirror_enabled"])
+
+    def test_canvas_to_norm_maps_live_image_rect(self):
+        app = self.make_app()
+        app._live_disp = (10, 20, 200, 100)  # (x, y, w, h) cua anh live tren canvas
+        self.assertEqual(app._canvas_to_norm(10, 20), (0.0, 0.0))
+        self.assertEqual(app._canvas_to_norm(210, 120), (1.0, 1.0))
+        self.assertEqual(app._canvas_to_norm(110, 70), (0.5, 0.5))
+        self.assertEqual(app._canvas_to_norm(0, 0), (0.0, 0.0))  # kep bien duoi
+        self.assertEqual(app._canvas_to_norm(999, 999), (1.0, 1.0))  # kep bien tren
+        app._live_disp = None
+        self.assertIsNone(app._canvas_to_norm(5, 5))
+
+    @unittest.skipUnless(appmod.np is not None, "can numpy cho frame that")
+    def test_capture_crops_zone_and_picks_vehicle_inside_zone(self):
+        np = appmod.np
+        appmod.ensure_storage()
+        app = self.make_app()
+        app.current_frame = np.arange(100 * 200 * 3, dtype=np.uint8).reshape(100, 200, 3)
+        app._zones = {"entry": (0.0, 0.0, 0.5, 1.0), "exit": None}
+        app.save_panorama_var = types.SimpleNamespace(get=lambda: False)
+        # car tam (30,30) TRONG vung trai; motorcycle tam (160,30) NGOAI vung nhung diem cao hon
+        dets = [
+            {"class_id": 2, "label": "car", "score": 0.5, "box": (20, 20, 20, 20)},
+            {"class_id": 3, "label": "motorcycle", "score": 0.9, "box": (150, 20, 20, 20)},
+        ]
+        app.detection_service = types.SimpleNamespace(enabled=True, detect_now=lambda frame: dets)
+        written = []
+
+        def write_image(path, frame):
+            written.append((path, frame.copy()))
+            write_fake_image(path, frame)
+            return True
+
+        appmod.cv2.imwrite = write_image
+        with mock.patch.object(appmod, "datetime", FakeDatetime):
+            self.assertTrue(app._capture_and_save(True, "A7FF5277", "02/01/2026 03:04:05"))
+        self.assertEqual(len(written), 1)  # khong luu toan canh
+        self.assertEqual(written[0][1].shape, (100, 100, 3))  # anh chinh = crop nua trai
+        rec = app.entry_records[0]
+        self.assertEqual(rec["vehicle_type"], "car")  # lay xe TRONG vung, bo xe diem cao ngoai vung
+        self.assertEqual(rec["vehicle_confidence"], "0.50")
+        self.assertEqual(rec["zone_status"], "in_zone")
+        with open(appmod.HISTORY_CSV, "r", newline="", encoding="utf-8-sig") as f:
+            rows = list(csv.reader(f))
+        self.assertEqual(rows[1][5:], ["car", "0.50", "in_zone"])
+
+    @unittest.skipUnless(appmod.np is not None, "can numpy cho frame that")
+    def test_capture_zone_outside_marks_outside_and_no_vehicle(self):
+        np = appmod.np
+        appmod.ensure_storage()
+        app = self.make_app()
+        app.current_frame = np.zeros((100, 200, 3), dtype=np.uint8)
+        app._zones = {"entry": (0.0, 0.0, 0.2, 1.0), "exit": None}
+        app.save_panorama_var = types.SimpleNamespace(get=lambda: False)
+        dets = [{"class_id": 2, "label": "car", "score": 0.9, "box": (90, 40, 20, 20)}]  # tam x=100 ngoai vung 0..40
+        app.detection_service = types.SimpleNamespace(enabled=True, detect_now=lambda frame: dets)
+        appmod.cv2.imwrite = write_fake_image
+        with mock.patch.object(appmod, "datetime", FakeDatetime):
+            self.assertTrue(app._capture_and_save(True, "A7FF5277", "02/01/2026 03:04:05"))
+        rec = app.entry_records[0]
+        self.assertEqual(rec["vehicle_type"], "")
+        self.assertEqual(rec["zone_status"], "outside")
+
+    @unittest.skipUnless(appmod.np is not None, "can numpy cho frame that")
+    def test_capture_saves_panorama_when_enabled(self):
+        np = appmod.np
+        appmod.ensure_storage()
+        app = self.make_app()
+        app.current_frame = np.zeros((100, 200, 3), dtype=np.uint8)
+        app._zones = {"entry": (0.0, 0.0, 0.5, 1.0), "exit": None}
+        app.save_panorama_var = types.SimpleNamespace(get=lambda: True)
+        app.detection_service = None  # tat nhan dien -> van cat duoc vung
+        written = []
+
+        def write_image(path, frame):
+            written.append((path, frame.copy()))
+            write_fake_image(path, frame)
+            return True
+
+        appmod.cv2.imwrite = write_image
+        with mock.patch.object(appmod, "datetime", FakeDatetime):
+            self.assertTrue(app._capture_and_save(True, "A7FF5277", "02/01/2026 03:04:05"))
+        self.assertEqual(len(written), 2)  # crop + toan canh
+        self.assertEqual(written[0][1].shape, (100, 100, 3))
+        self.assertEqual(written[1][1].shape, (100, 200, 3))
+        self.assertIn("_VAO_FULL_", os.path.basename(written[1][0]))
+        rec = app.entry_records[0]
+        self.assertEqual(rec["zone_status"], "cropped")
+        self.assertTrue(rec["panorama_path"])
+
+    @unittest.skipUnless(appmod.np is not None, "can numpy cho frame that")
+    def test_draw_zones_on_frame_returns_copy_not_mutate(self):
+        np = appmod.np
+        app = self.make_app()
+        app._zones = {"entry": (0.0, 0.0, 0.5, 1.0), "exit": (0.5, 0.0, 1.0, 1.0)}
+        app.zone_edit_mode = False
+        app.zone_target_var = types.SimpleNamespace(get=lambda: "entry")
+        frame = np.zeros((100, 200, 3), dtype=np.uint8)
+        out = app._draw_zones_on_frame(frame)
+        self.assertIsNot(out, frame)  # tra ve ban copy, khong ghi de current_frame
+        np.testing.assert_array_equal(out, frame)  # fake cv2 ve no-op -> gia tri khong doi
+
+    def test_zone_edit_button_and_radios_wired(self):
+        source = APP_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        func_names = [n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
+        for name in ("_toggle_zone_edit", "_on_save_panorama_toggle", "_on_zone_press", "_on_zone_drag",
+                     "_on_zone_release", "_on_zone_clear", "_get_zone", "_save_panorama_enabled",
+                     "_draw_zones_on_frame", "_persist_config"):
+            self.assertIn(name, func_names)
+        # Nut "Vung chup" goi _toggle_zone_edit
+        wired = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "Button":
+                text = cmd = None
+                for kw in node.keywords:
+                    if kw.arg == "text" and isinstance(kw.value, ast.Constant):
+                        text = kw.value.value
+                    elif kw.arg == "command" and isinstance(kw.value, ast.Attribute):
+                        cmd = kw.value.attr
+                if text == "Vùng chụp" and cmd == "_toggle_zone_edit":
+                    wired = True
+        self.assertTrue(wired)
+        # live_canvas bind du 4 su kien chuot cho ve vung
+        self.assertIn('self.live_canvas.bind("<ButtonPress-1>", self._on_zone_press)', source)
+        self.assertIn('self.live_canvas.bind("<B1-Motion>", self._on_zone_drag)', source)
+        self.assertIn('self.live_canvas.bind("<ButtonRelease-1>", self._on_zone_release)', source)
+        self.assertIn('self.live_canvas.bind("<ButtonPress-3>", self._on_zone_clear)', source)
 
 
 if __name__ == "__main__":
