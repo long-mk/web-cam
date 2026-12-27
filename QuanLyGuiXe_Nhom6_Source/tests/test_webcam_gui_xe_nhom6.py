@@ -382,14 +382,74 @@ class WebcamAppTests(unittest.TestCase):
         self.assertEqual(os.listdir(appmod.DIR_EXIT), [])
         self.assertIn("Không lưu được ảnh", app.status_var.get())
 
-    def test_no_frame_returns_false_and_leaves_csv(self):
+    def test_no_frame_still_records_event_and_counts(self):
+        """C+E: camera tat van ghi CSV + dem, khong tao file anh."""
         appmod.ensure_storage()
         before = Path(appmod.HISTORY_CSV).read_bytes()
         app = self.make_app()
         app.current_frame = None
-        self.assertFalse(app._capture_and_save(True, "A7FF5277", "x"))
-        self.assertEqual(Path(appmod.HISTORY_CSV).read_bytes(), before)
-        self.assertEqual(app.entry_records, [])
+        # VAO khong anh -> True, dem tang, CSV them dong image_path rong
+        self.assertTrue(app._capture_and_save(True, "A7FF5277", "02/01/2026 03:04:05"))
+        self.assertEqual(app.entry_records[0]["path"], "")
+        self.assertEqual(app.entry_records[0]["zone_status"], "no_image")
+        self.assertEqual(app.parked_uids, {"A7FF5277"})
+        self.assertNotEqual(Path(appmod.HISTORY_CSV).read_bytes(), before)
+        # RA cung UID -> het trong bai
+        self.assertTrue(app._capture_and_save(False, "A7FF5277", "02/01/2026 03:04:06"))
+        self.assertEqual(app.parked_uids, set())
+        # Khong tao file anh o nao
+        self.assertEqual(os.listdir(appmod.DIR_ENTRY), [])
+        self.assertEqual(os.listdir(appmod.DIR_EXIT), [])
+        with open(appmod.HISTORY_CSV, "r", newline="", encoding="utf-8-sig") as f:
+            rows = list(csv.reader(f))
+        self.assertEqual(rows[1][:2], ["ENTRY", "A7FF5277"])
+        self.assertEqual(rows[1][4], "")   # image_path rong
+        self.assertEqual(rows[1][7], "no_image")
+        self.assertEqual(rows[2][7], "no_image")
+
+    def test_load_history_counts_rows_even_if_image_missing(self):
+        """E: dong ENTRY/EXIT van duoc dem khi file anh khong con ton tai."""
+        img = os.path.join(self.tmp.name, "gone.jpg")
+        Path(img).write_bytes(b"img")
+        rows = [
+            ["ENTRY", "U1", "LUOT", "02/01/2026 03:04:00", img, "", ""],
+            ["ENTRY", "U2", "NGAY", "02/01/2026 03:04:01", "", "", ""],  # su kien khong anh
+        ]
+        self._write_history_csv(rows)
+        os.remove(img)  # anh U1 bi xoa ngoai app
+        app = self.make_app()
+        app.root = mock.Mock()
+        app.entry_counter_var = FakeStatusVar()
+        app.entry_info_var = FakeStatusVar()
+        app.entry_img_label = mock.Mock()
+        app.exit_counter_var = FakeStatusVar()
+        app.exit_info_var = FakeStatusVar()
+        app.exit_img_label = mock.Mock()
+        del app._show_entry_record
+        del app._show_exit_record
+        app._load_history()
+        self.assertEqual([r["uid"] for r in app.entry_records], ["U1", "U2"])
+        self.assertEqual(app.parked_uids, {"U1", "U2"})  # dem du thieu anh
+
+    def test_delete_no_image_event_removes_correct_row(self):
+        """Xoa su kien khong anh khop dung dong theo uid + thoi gian (khong phai dong dau)."""
+        rows = [
+            ["ENTRY", "U1", "LUOT", "02/01/2026 03:04:00", "", "", ""],
+            ["ENTRY", "U2", "NGAY", "02/01/2026 03:04:01", "", "", ""],
+        ]
+        app = self._prepare_history_app(rows)
+        self.assertEqual(app.parked_uids, {"U1", "U2"})
+        app._update_slot_label = mock.Mock()
+        app.entry_idx = 1  # chon U2 (khong anh)
+        with mock.patch.object(appmod.messagebox, "askyesno", return_value=True):
+            self.assertTrue(app._delete_selected_image(True))
+        with open(appmod.HISTORY_CSV, "r", newline="", encoding="utf-8-sig") as f:
+            out_rows = list(csv.reader(f))
+        self.assertEqual(len(out_rows), 2)  # header + con U1
+        self.assertEqual(out_rows[1][1], "U1")
+        self.assertEqual([r["uid"] for r in app.entry_records], ["U1"])
+        self.assertEqual(app.parked_uids, {"U1"})
+
 
     def test_simulate_entry_then_exit_returns_slot_count_to_zero(self):
         appmod.ensure_storage()
@@ -2227,6 +2287,54 @@ class WebcamAppTests(unittest.TestCase):
         out = app._draw_zones_on_frame(frame)
         self.assertIsNot(out, frame)  # tra ve ban copy, khong ghi de current_frame
         np.testing.assert_array_equal(out, frame)  # fake cv2 ve no-op -> gia tri khong doi
+
+    def test_mirror_toggle_flips_zone_x(self):
+        app = self.make_app()
+        cfg_path = os.path.join(self.tmp.name, "config.json")
+        self.addCleanup(setattr, appmod, "CONFIG_JSON", appmod.CONFIG_JSON)
+        appmod.CONFIG_JSON = cfg_path
+        app.config = {}
+        app._zones = {"entry": (0.0, 0.1, 0.4, 0.9), "exit": None}
+        app.zone_target_var = types.SimpleNamespace(get=lambda: "entry")
+        app.save_panorama_var = types.SimpleNamespace(get=lambda: False)
+        app.mirror_enabled_var = types.SimpleNamespace(get=lambda: True)
+        app._on_mirror_toggle()
+        # (0.0,0.1,0.4,0.9) -> dao x -> (0.6,0.1,1.0,0.9)
+        self.assertEqual(app._zones["entry"], (0.6, 0.1, 1.0, 0.9))
+        # tat lat -> dao lai ve gan dung goc
+        app.mirror_enabled_var = types.SimpleNamespace(get=lambda: False)
+        app._on_mirror_toggle()
+        self.assertEqual(app._zones["entry"], (0.0, 0.1, 0.4, 0.9))
+
+    @unittest.skipUnless(appmod.np is not None, "can numpy cho frame that")
+    def test_delete_removes_panorama_image(self):
+        np = appmod.np
+        appmod.ensure_storage()
+        app = self.make_app()
+        app.current_frame = np.zeros((100, 200, 3), dtype=np.uint8)
+        app._zones = {"entry": (0.0, 0.0, 0.5, 1.0), "exit": None}
+        app.save_panorama_var = types.SimpleNamespace(get=lambda: True)
+        app.detection_service = None
+        appmod.cv2.imwrite = write_fake_image
+        with mock.patch.object(appmod, "datetime", FakeDatetime):
+            self.assertTrue(app._capture_and_save(True, "A7FF5277", "02/01/2026 03:04:05"))
+        rec = app.entry_records[0]
+        self.assertTrue(rec["panorama_path"] and os.path.exists(rec["panorama_path"]))
+        self.assertTrue(os.path.exists(rec["path"]))
+        app.entry_idx = 0
+        app.root = mock.Mock()
+        app.entry_counter_var = FakeStatusVar()
+        app.entry_info_var = FakeStatusVar()
+        app.entry_img_label = mock.Mock()
+        app.exit_counter_var = FakeStatusVar()
+        app.exit_info_var = FakeStatusVar()
+        app.exit_img_label = mock.Mock()
+        del app._show_entry_record
+        del app._show_exit_record
+        with mock.patch.object(appmod.messagebox, "askyesno", return_value=True):
+            self.assertTrue(app._delete_selected_image(True))
+        self.assertFalse(os.path.exists(rec["path"]))
+        self.assertFalse(os.path.exists(rec["panorama_path"]))  # panorama cung bi xoa theo
 
     def test_zone_edit_button_and_radios_wired(self):
         source = APP_PATH.read_text(encoding="utf-8")

@@ -174,6 +174,7 @@ ZONE_STATUS_NO_ZONE = "no_zone"
 ZONE_STATUS_IN = "in_zone"
 ZONE_STATUS_OUTSIDE = "outside"
 ZONE_STATUS_CROPPED = "cropped"
+ZONE_STATUS_NO_IMAGE = "no_image"  # su kien ghi nhan khi camera tat (khong co anh)
 
 
 def load_config(path: str = None) -> dict:
@@ -1403,10 +1404,24 @@ class ParkingWebcamApp:
 
     def _on_mirror_toggle(self):
         enabled = bool(self.mirror_enabled_var.get())
+        # Vung luu theo khong gian hien thi; lat khung hinh thi dao truc x cua vung
+        # de van bam dung lan vat ly (tat->bat->tat thi dao 2 lan = nguyen vi tri).
+        self._flip_zones_x()
         self._persist_config()
         self.status_var.set(
             "Đã bật lật ngang ảnh camera." if enabled else "Đã tắt lật ngang ảnh camera."
         )
+
+    def _flip_zones_x(self):
+        """Dao truc x cua ca 2 vung (normalized) theo chieu lat ngang khung hinh."""
+        zones = getattr(self, "_zones", None)
+        if not zones:
+            return
+        for key in ("entry", "exit"):
+            z = zones.get(key)
+            if z:
+                x0, y0, x1, y1 = z
+                zones[key] = parse_zone((1.0 - x1, y0, 1.0 - x0, y1)) or z
 
     def _on_threshold_change(self, value):
         service = getattr(self, "detection_service", None)
@@ -1964,14 +1979,15 @@ class ParkingWebcamApp:
         with self.frame_lock:
             frame = None if self.current_frame is None else self.current_frame.copy()
 
-        if frame is None:
-            self.status_var.set("Chưa có hình ảnh từ camera để chụp! Hãy bấm Bật camera trước.")
-            return False
-
         card_type = get_card_type(uid)
         tag = "VAO" if is_entry else "RA"
         folder = DIR_ENTRY if is_entry else DIR_EXIT
         event_name = "ENTRY" if is_entry else "EXIT"
+
+        # Camera tat / chua co frame: VAN ghi nhan su kien + dem (tach "so cai" khoi
+        # "bang chung anh"), chi khong luu anh. Loi ghi CSV van khong dem sai.
+        if frame is None:
+            return self._record_event_without_image(is_entry, uid, time_str, card_type, event_name)
 
         # Vung chup cho loai su kien nay (ENTRY -> vung vao, EXIT -> vung ra)
         zone = self._get_zone(is_entry)
@@ -2125,6 +2141,48 @@ class ParkingWebcamApp:
         self._update_slot_label()
         return True
 
+    def _record_event_without_image(self, is_entry: bool, uid: str, time_str: str,
+                                    card_type: str, event_name: str) -> bool:
+        """Ghi nhan su kien khi khong co frame (camera tat): van CSV + van dem, khong anh."""
+        try:
+            ensure_csv_file(HISTORY_CSV)
+            with open(HISTORY_CSV, "a", newline="", encoding="utf-8") as f:
+                csv.writer(f).writerow([
+                    event_name, uid, card_type, time_str, "", "", "", ZONE_STATUS_NO_IMAGE
+                ])
+        except OSError as exc:
+            self.status_var.set(f"Lỗi: Không ghi được lịch sử CSV cho thẻ {uid}: {exc}")
+            return False
+
+        record = {
+            "uid": uid, "card_type": card_type, "time": time_str, "path": "",
+            "vehicle_type": "", "vehicle_confidence": "",
+            "zone_status": ZONE_STATUS_NO_IMAGE, "panorama_path": "",
+        }
+        note = " (không có ảnh - camera tắt)"
+        if is_entry:
+            self.entry_records.append(record)
+            self.entry_idx = len(self.entry_records) - 1
+            self.parked_uids.add(uid)
+            self._show_entry_record()
+            self.status_var.set(
+                f"Đã ghi nhận xe VÀO - Thẻ {uid} ({card_type_label_vi(card_type)}){note}"
+            )
+        else:
+            self.exit_records.append(record)
+            self.exit_idx = len(self.exit_records) - 1
+            self.parked_uids.discard(uid)
+            self._show_exit_record()
+            matched_idx = self._find_latest_entry_by_uid(uid)
+            if matched_idx >= 0:
+                self.entry_idx = matched_idx
+                self._show_entry_record()
+            self.status_var.set(
+                f"Đã ghi nhận xe RA - Thẻ {uid} ({card_type_label_vi(card_type)}){note}"
+            )
+        self._update_slot_label()
+        return True
+
     def _find_latest_entry_by_uid(self, uid: str) -> int:
         for i in range(len(self.entry_records) - 1, -1, -1):
             if self.entry_records[i]["uid"] == uid:
@@ -2181,8 +2239,6 @@ class ParkingWebcamApp:
                 reader = csv.DictReader(f)
                 for row in reader:
                     path = (row.get("image_path") or "").strip()
-                    if not path or not os.path.exists(path):
-                        continue
                     rec = {
                         "uid": (row.get("uid") or "").strip().upper(),
                         "card_type": row.get("card_type") or "CHUA GAN",
@@ -2217,14 +2273,29 @@ class ParkingWebcamApp:
         self.slot_label.configure(text=f"Xe: {count}/{MAX_PARKING_SLOTS}")
 
     # ---------------- HIEN THI & LAT ANH CU ----------------
+    def _render_history_image(self, prefix: str, rec: dict):
+        """Hien anh cua mot record lich su; thieu/rong path -> bao 'khong co anh'."""
+        label = getattr(self, f"{prefix}_img_label", None)
+        path = str(rec.get("path") or "")
+        frame = cv2.imread(path) if path else None
+        if frame is not None:
+            self._render_cv_image(frame, label, target=prefix)
+        elif label is not None:
+            if prefix == "entry":
+                self.tk_entry_img = None
+            else:
+                self.tk_exit_img = None
+            try:
+                label.configure(image="", text="Không có ảnh (camera tắt hoặc ảnh đã bị xoá)")
+            except Exception:
+                pass
+
     def _show_entry_record(self):
         if not self.entry_records or self.entry_idx < 0:
             self._reset_panel("entry")
             return
         rec = self.entry_records[self.entry_idx]
-        frame = cv2.imread(rec["path"])
-        if frame is not None:
-            self._render_cv_image(frame, self.entry_img_label, target="entry")
+        self._render_history_image("entry", rec)
         self.entry_info_var.set(
             f"Mã thẻ: {rec['uid']}  |  Loại thẻ: {card_type_label_vi(rec['card_type'])}  |  "
             f"Phương tiện: {format_vehicle_info(rec)}  |  Giờ vào: {rec['time']}"
@@ -2236,9 +2307,7 @@ class ParkingWebcamApp:
             self._reset_panel("exit")
             return
         rec = self.exit_records[self.exit_idx]
-        frame = cv2.imread(rec["path"])
-        if frame is not None:
-            self._render_cv_image(frame, self.exit_img_label, target="exit")
+        self._render_history_image("exit", rec)
         self.exit_info_var.set(
             f"Mã thẻ: {rec['uid']}  |  Loại thẻ: {card_type_label_vi(rec['card_type'])}  |  "
             f"Phương tiện: {format_vehicle_info(rec)}  |  Giờ ra: {rec['time']}"
@@ -2297,9 +2366,6 @@ class ParkingWebcamApp:
             with open(HISTORY_CSV, "r", newline="", encoding="utf-8-sig", errors="replace") as f:
                 reader = csv.DictReader(f)
                 for row in reader:
-                    path = (row.get("image_path") or "").strip()
-                    if not path or not os.path.exists(path):
-                        continue
                     uid = (row.get("uid") or "").strip().upper()
                     ev = (row.get("event") or "").strip()
                     if ev == "ENTRY":
@@ -2367,7 +2433,14 @@ class ParkingWebcamApp:
                 path_col = header.index("image_path")
             except ValueError:
                 ev_col, path_col = 0, 4
+            try:
+                uid_col = header.index("uid")
+                ts_col = header.index("timestamp_str")
+            except ValueError:
+                uid_col, ts_col = 1, 3
             target_key = normalize_path_key(image_path)
+            target_uid = str(rec.get("uid") or "").strip().upper()
+            target_time = str(rec.get("time") or "").strip()
             match_i = -1
             for i in range(1, len(rows)):
                 row = rows[i]
@@ -2375,8 +2448,19 @@ class ParkingWebcamApp:
                     continue
                 if row[ev_col].strip() != event_name:
                     continue
-                if normalize_path_key(row[path_col]) != target_key:
-                    continue
+                if image_path:
+                    # Su kien co anh: khop dung duong dan (duoc chuan hoa).
+                    if normalize_path_key(row[path_col]) != target_key:
+                        continue
+                else:
+                    # Su kien khong anh (image_path rong): khop theo uid + thoi gian
+                    # vi duong dan rong khong phan biet duoc cac dong voi nhau.
+                    if len(row) <= max(uid_col, ts_col):
+                        continue
+                    if row[uid_col].strip().upper() != target_uid:
+                        continue
+                    if row[ts_col].strip() != target_time:
+                        continue
                 match_i = i
                 break
             if match_i < 0:
@@ -2422,6 +2506,23 @@ class ParkingWebcamApp:
                         f"Bản sao CSV: {backup_path}"
                     )
                 return False
+
+        # 2b) Xoa ca anh toan canh lien quan (neu co) de khong de lai file roi.
+        #     Trong phien: dung panorama_path trong record. Sau khi nap lai (CSV
+        #     khong luu panorama_path): suy ra tu ten anh chinh (_VAO_ -> _VAO_FULL_).
+        pano = str(rec.get("panorama_path") or "")
+        if not pano and image_path:
+            d = os.path.dirname(image_path)
+            stem, ext = os.path.splitext(os.path.basename(image_path))
+            derived = os.path.join(d, stem.replace(f"_{tag}_", f"_{tag}_FULL_", 1) + ext)
+            if derived != image_path and os.path.exists(derived):
+                pano = derived
+        if pano:
+            try:
+                if os.path.exists(pano):
+                    os.remove(pano)
+            except OSError:
+                pass
 
         # 3) Cap nhat bo nho + giao dien (chi panel tuong ung; khong dung toi cap VAO/RA con lai).
         records.pop(idx)
