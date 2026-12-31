@@ -1085,6 +1085,7 @@ class ParkingWebcamApp:
         self.frame_lock = threading.Lock()
         self.serial_conn = None
         self.serial_running = False
+        self.serial_stop = threading.Event()
         self.event_queue = queue.Queue()
         self.closing = False
 
@@ -2054,12 +2055,14 @@ class ParkingWebcamApp:
             messagebox.showerror("Lỗi kết nối", f"Không mở được {port}:\n{exc}")
             return
 
+        self.serial_stop = threading.Event()
         self.serial_running = True
         self.btn_serial.configure(text="Ngắt kết nối", bg="#DC2626")
         self.status_var.set(f"Đã kết nối Arduino tại {port} ({BAUD_RATE} baud).")
         threading.Thread(target=self._serial_reader_loop, daemon=True).start()
 
     def _disconnect_serial(self):
+        self.serial_stop.set()
         self.serial_running = False
         if self.serial_conn is not None:
             try:
@@ -2071,18 +2074,53 @@ class ParkingWebcamApp:
         self.status_var.set("Đã ngắt kết nối Arduino.")
 
     def _serial_reader_loop(self):
+        """Read complete lines across timeouts and reconnect after a port failure."""
+        stop = getattr(self, "serial_stop", None) or threading.Event()
         conn = self.serial_conn
-        while self.serial_running and conn is not None and self.serial_conn is conn:
+        port = getattr(conn, "port", None)
+        pending = bytearray()
+        while not stop.is_set() and self.serial_running:
             try:
-                raw = conn.readline().decode("utf-8", errors="ignore").strip()
-            except Exception:
-                # Chi bao mat ket noi khi day la ket noi hien tai va khong phai do minh chu dong dong
-                if self.serial_running and not self.closing and self.serial_conn is conn:
+                chunk = conn.readline()
+                if not chunk:
+                    continue
+                pending.extend(chunk)
+                if len(pending) > 4096:
+                    pending.clear()
+                    continue
+                if not pending.endswith(b"\n"):
+                    continue
+                raw = pending.decode("utf-8", errors="replace").strip()
+                pending.clear()
+                parsed = parse_serial_line(raw)
+                if parsed is not None:
+                    self.event_queue.put(parsed)
+            except Exception as exc:
+                if stop.is_set() or not self.serial_running:
+                    break
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                pending.clear()
+                if not port:
                     self.event_queue.put(("DISCONNECT", "", ""))
-                break
-            parsed = parse_serial_line(raw)
-            if parsed is not None:
-                self.event_queue.put(parsed)
+                    break
+                self.event_queue.put(("SERIAL_STATUS", "", "Mất kết nối Arduino, đang thử lại."))
+                while not stop.wait(2):
+                    try:
+                        replacement = serial.Serial(port, BAUD_RATE, timeout=1)
+                    except Exception:
+                        continue
+                    if stop.is_set():
+                        replacement.close()
+                        return
+                    conn = replacement
+                    self.serial_conn = conn
+                    self.event_queue.put(("SERIAL_STATUS", "", f"Đã kết nối lại {port}."))
+                    break
+                else:
+                    break
 
     def _process_event_queue(self):
         if self.closing:
@@ -2090,13 +2128,16 @@ class ParkingWebcamApp:
         try:
             while True:
                 ev_type, uid, time_str = self.event_queue.get_nowait()
-                if ev_type == "DISCONNECT":
+                if ev_type == "SERIAL_STATUS":
+                    self.status_var.set(time_str)
+                elif ev_type == "DISCONNECT":
                     self._disconnect_serial()
                     self.status_var.set("Mất kết nối với Arduino.")
-                elif ev_type == "ENTRY":
-                    self._capture_and_save(is_entry=True, uid=uid, time_str=time_str)
-                elif ev_type == "EXIT":
-                    self._capture_and_save(is_entry=False, uid=uid, time_str=time_str)
+                elif ev_type in ("ENTRY", "EXIT"):
+                    try:
+                        self._capture_and_save(is_entry=ev_type == "ENTRY", uid=uid, time_str=time_str)
+                    except Exception as exc:
+                        self.status_var.set(f"Lỗi xử lý lượt {ev_type} ({uid}): {exc}")
         except queue.Empty:
             pass
         if not self.closing:
@@ -2742,3 +2783,4 @@ if __name__ == "__main__":
     root = tk.Tk()
     app = ParkingWebcamApp(root)
     root.mainloop()
+
