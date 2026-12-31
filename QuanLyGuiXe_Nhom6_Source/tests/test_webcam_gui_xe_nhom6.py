@@ -214,9 +214,10 @@ class WebcamAppTests(unittest.TestCase):
     # ---------- Giao thuc Arduino / parser ----------
     def test_protocol_constants(self):
         self.assertEqual(appmod.BAUD_RATE, 9600)
-        self.assertEqual(appmod.get_card_type("a7ff5277"), "LUOT")
+        self.assertEqual(appmod.MAX_PARKING_SLOTS, 5)
+        self.assertEqual(appmod.get_card_type("a7ff5277"), "THANG")
         self.assertEqual(appmod.get_card_type("6982010E"), "NGAY")
-        self.assertEqual(appmod.get_card_type("F73F0012"), "THANG")
+        self.assertEqual(appmod.get_card_type("F73F0012"), "NGAY")
         self.assertEqual(appmod.get_card_type("UNKNOWN"), "CHUA GAN")
 
     def test_parse_serial_line_valid(self):
@@ -1701,7 +1702,7 @@ class WebcamAppTests(unittest.TestCase):
         self.assertEqual(appmod.card_type_label_vi("LƯỢT"), "LƯỢT")  # da co dau -> giu nguyen
         self.assertEqual(appmod.card_type_label_vi("KHAC"), "KHAC")
         # Gia tri noi bo / CSV / giao thuc khong doi
-        self.assertEqual(appmod.get_card_type("a7ff5277"), "LUOT")
+        self.assertEqual(appmod.get_card_type("a7ff5277"), "THANG")
         self.assertEqual(appmod.get_card_type("UNKNOWN"), "CHUA GAN")
         self.assertEqual(
             appmod.CSV_HEADER,
@@ -1733,20 +1734,20 @@ class WebcamAppTests(unittest.TestCase):
             rows = list(csv.reader(f))
         self.assertEqual(rows[1][0], "ENTRY")
         self.assertEqual(rows[1][1], "A7FF5277")
-        self.assertEqual(rows[1][2], "LUOT")
+        self.assertEqual(rows[1][2], "THANG")
         self.assertEqual(rows[1][5], "car")
         self.assertEqual(rows[1][6], "0.87")
         # UI / status hien thi tieng Viet co dau
-        self.assertEqual(app.entry_records[0]["card_type"], "LUOT")
+        self.assertEqual(app.entry_records[0]["card_type"], "THANG")
         self.assertEqual(app.entry_records[0]["vehicle_type"], "car")
-        self.assertIn("Loại thẻ: LƯỢT", app.entry_info_var.get())
+        self.assertIn("Loại thẻ: THÁNG", app.entry_info_var.get())
         self.assertIn("Phương tiện: Ô tô (0.87)", app.entry_info_var.get())
-        self.assertNotIn("LUOT", app.entry_info_var.get())
+        self.assertNotIn("THANG", app.entry_info_var.get())
         self.assertNotIn("car (", app.entry_info_var.get())
-        self.assertIn("Thẻ A7FF5277 (LƯỢT)", app.status_var.get())
+        self.assertIn("Thẻ A7FF5277 (THÁNG)", app.status_var.get())
         self.assertIn("Xe: Ô tô (0.87)", app.status_var.get())
 
-        # _load_history tu CSV cu (LUOT / car) van resolve va hien thi tieng Viet
+        # _load_history tu CSV cu (THANG / car) van resolve va hien thi tieng Viet
         app2 = self.make_app()
         app2.root = mock.Mock()
         app2.entry_counter_var = FakeStatusVar()
@@ -1761,8 +1762,8 @@ class WebcamAppTests(unittest.TestCase):
         del app2._show_exit_record
         app2._load_history()
         app2._show_entry_record()
-        self.assertEqual(app2.entry_records[0]["card_type"], "LUOT")
-        self.assertIn("Loại thẻ: LƯỢT", app2.entry_info_var.get())
+        self.assertEqual(app2.entry_records[0]["card_type"], "THANG")
+        self.assertIn("Loại thẻ: THÁNG", app2.entry_info_var.get())
         self.assertIn("Phương tiện: Ô tô (0.87)", app2.entry_info_var.get())
 
     def test_ui_labels_are_accented_vietnamese(self):

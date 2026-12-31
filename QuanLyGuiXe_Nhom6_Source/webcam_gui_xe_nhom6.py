@@ -83,7 +83,7 @@ def resolve_icon_path(ext: str = ".ico") -> str:
     return os.path.join(APP_DIR, rel)
 
 BAUD_RATE = 9600
-MAX_PARKING_SLOTS = 20
+MAX_PARKING_SLOTS = 5
 APP_VERSION = "1.0.0"
 CSV_HEADER = ["event", "uid", "card_type", "timestamp_str", "image_path", "vehicle_type", "vehicle_confidence", "zone_status"]
 # Header cua ban cu (5 cot, roi 7 cot truoc khi them chia vung chup) - duoc migrate an toan
@@ -131,11 +131,11 @@ CAMERA_MAX_READ_FAILURES = 10
 CAMERA_READ_BACKOFF_SEC = 0.05
 CAMERA_MAX_WORKERS = 2
 
-# Phan loai the co dinh khop voi code Arduino
+# Phan loai the co dinh khop voi code Arduino (ParkingLCDDemo.ino)
 CARD_TYPES = {
-    "A7FF5277": "LUOT",
+    "A7FF5277": "THANG",
     "6982010E": "NGAY",
-    "F73F0012": "THANG",
+    "F73F0012": "NGAY",
 }
 # Nhan loai the chi dung cho hien thi (gia tri trong CSV / CARD_TYPES giu nguyen)
 CARD_TYPE_VI = {

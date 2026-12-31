@@ -19,7 +19,7 @@
   - Sự kiện `EXIT` lưu ảnh vào `anh_ra/` và hiển thị ở khung **Ảnh xe đi ra**.
 - **Đối chiếu UID:** khi có xe ra, khung ảnh vào tự động chuyển về ảnh `ENTRY` gần nhất của cùng mã thẻ.
 - **Xem lại ảnh:** nút `<` `>` duyệt lịch sử ảnh vào/ra; nút **Mở thư mục** mở nhanh thư mục ảnh.
-- **Quản lý sức chứa:** hiển thị số xe hiện trong bãi `Xe: X/20` theo danh sách UID đang gửi.
+- **Quản lý sức chứa:** hiển thị số xe hiện trong bãi `Xe: X/5` theo danh sách UID đang gửi.
 - **Lịch sử CSV:** lưu tự động vào `lich_su_gui_xe.csv`, mở trực tiếp bằng Excel (header UTF-8 có BOM, dòng ghi thêm không chèn BOM).
 - **Lưu trữ an toàn:**
   - Tên ảnh không trùng kể cả nhiều sự kiện cùng UID trong cùng giây (`_1`, `_2`, ...).
@@ -27,14 +27,14 @@
   - CSV trống hoặc thiếu/sai header được sao lưu bản cũ (`.bak_<thời gian>`) rồi sửa header an toàn, không tự xóa lịch sử.
 - **Nút điều khiển thử:** **Test VÀO** / **Test RA** chụp thử ngay cả khi chưa kết nối Arduino.
 
-### Loại thẻ mẫu
+### Loại thẻ mẫu (khớp với `ParkingLCDDemo.ino`)
 
 | UID | Loại thẻ |
 |---|---|
-| `A7FF5277` | `LUOT` |
+| `A7FF5277` | `THANG` |
 | `6982010E` | `NGAY` |
-| `F73F0012` | `THANG` |
-| Khác | `CHUA GAN` |
+| `F73F0012` | `NGAY` |
+| Khác | `CHUA GAN` (trên Arduino tính vé ngày theo ca) |
 
 ---
 
@@ -44,7 +44,7 @@ Bố cục 3 phần, giữ nguyên trong toàn bộ phiên bản:
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────┐
-│ Arduino: [COM] ↻ [Ket noi mach]  Camera: [nguồn] [Bat cam]  Xe: 0/20 │
+│ Arduino: [COM] ↻ [Ket noi mach]  Camera: [nguồn] [Bat cam]  Xe: 0/5  │
 │                                              [Test VÀO] [Test RA]    │
 ├─────────────────────────────────────────────────────────────────────┤
 │                         CAMERA TRỰC TIẾP                            │
