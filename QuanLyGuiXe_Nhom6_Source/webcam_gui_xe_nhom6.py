@@ -45,6 +45,11 @@ try:
 except ImportError:
     HAS_SERIAL = False
 
+try:
+    import phone_cam_server as phone_cam_mod
+except ImportError:
+    phone_cam_mod = None
+
 # --- CAU HINH CO BAN ---
 def _resolve_app_dir() -> str:
     """Thu muc lam viec: canh file .exe khi dong goi PyInstaller, canh file .py khi chay nguon."""
@@ -1070,6 +1075,10 @@ class ParkingWebcamApp:
 
         # Trang thai Camera & Serial
         self.camera_service = CameraCaptureService()
+        self.phone_cam_server = None
+        self._active_cam_kind = "capture"  # "capture" | "phone_qr"
+        self._qr_window = None
+        self._tk_qr_img = None
         self._cam_ui_state = None
         self._cam_ui_error = ""
         self.current_frame = None
@@ -1173,8 +1182,14 @@ class ParkingWebcamApp:
         self.cam_combo = ttk.Combobox(
             top,
             textvariable=self.cam_mode_var,
-            values=["Camera 0 (tích hợp)", "Camera 1 (USB / điện thoại)", "Camera 2 (USB / điện thoại)", "Điện thoại (Wi-Fi)"],
-            width=20,
+            values=[
+                "Camera 0 (tích hợp)",
+                "Camera 1 (USB / điện thoại)",
+                "Camera 2 (USB / điện thoại)",
+                "Điện thoại (QR)",
+                "Điện thoại (Wi-Fi)",
+            ],
+            width=22,
             state="readonly",
         )
         self.cam_combo.pack(side=tk.LEFT, padx=(4, 4))
@@ -1189,7 +1204,13 @@ class ParkingWebcamApp:
             top, text="Bật camera", command=self._toggle_camera, bg="#059669", fg="white",
             font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=10, cursor="hand2"
         )
-        self.btn_camera.pack(side=tk.LEFT, padx=(0, 12))
+        self.btn_camera.pack(side=tk.LEFT, padx=(0, 4))
+
+        self.btn_qr = tk.Button(
+            top, text="Mã QR", command=self._open_phone_qr, bg="#7C3AED", fg="white",
+            font=("Segoe UI", 9, "bold"), relief=tk.FLAT, padx=8, cursor="hand2"
+        )
+        self.btn_qr.pack(side=tk.LEFT, padx=(0, 12))
 
         # Ben phai thanh tren cung: Nut Test + So xe
         self.slot_label = tk.Label(
@@ -1578,8 +1599,78 @@ class ParkingWebcamApp:
         except Exception:
             pass
 
+    def _active_camera_source(self):
+        if getattr(self, "_active_cam_kind", "capture") == "phone_qr":
+            return getattr(self, "phone_cam_server", None)
+        return getattr(self, "camera_service", None)
+
+    def _close_qr_window(self):
+        win = getattr(self, "_qr_window", None)
+        self._qr_window = None
+        self._tk_qr_img = None
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+    def _show_qr_dialog(self, url: str):
+        self._close_qr_window()
+        win = tk.Toplevel(self.root)
+        win.title("Quét mã QR để mở camera điện thoại")
+        win.configure(bg="white")
+        win.resizable(False, False)
+        win.protocol("WM_DELETE_WINDOW", self._close_qr_window)
+        self._qr_window = win
+
+        tk.Label(
+            win,
+            text="Quét mã QR bằng camera điện thoại",
+            bg="white", fg="#111827", font=("Segoe UI", 11, "bold"),
+        ).pack(padx=16, pady=(14, 4))
+        tk.Label(
+            win,
+            text="Điện thoại và laptop cần chung mạng Wi-Fi\n(hoặc bật điểm phát sóng từ điện thoại).\nLần đầu bấm Nâng cao → Tiếp tục truy cập.",
+            bg="white", fg="#374151", font=("Segoe UI", 9), justify=tk.CENTER,
+        ).pack(padx=16, pady=(0, 8))
+
+        if phone_cam_mod is not None and phone_cam_mod.HAS_QRCODE:
+            try:
+                qr_pil = phone_cam_mod.generate_qr_pil_image(url, size=240)
+                photo = ImageTk.PhotoImage(qr_pil)
+                self._tk_qr_img = photo
+                tk.Label(win, image=photo, bg="white").pack(padx=16, pady=4)
+            except Exception as exc:
+                tk.Label(win, text=f"Không tạo được mã QR: {exc}", bg="white", fg="#DC2626").pack(padx=16, pady=8)
+        else:
+            tk.Label(
+                win,
+                text="Thiếu thư viện qrcode — hãy mở đường dẫn bên dưới trên điện thoại.",
+                bg="white", fg="#D97706", font=("Segoe UI", 9), wraplength=280,
+            ).pack(padx=16, pady=8)
+
+        url_entry = tk.Entry(win, width=42, font=("Segoe UI", 8), justify=tk.CENTER)
+        url_entry.insert(0, url)
+        url_entry.configure(state="readonly")
+        url_entry.pack(padx=16, pady=(6, 10))
+
+        tk.Button(
+            win, text="Đóng", command=self._close_qr_window,
+            bg="#2563EB", fg="white", font=("Segoe UI", 9, "bold"),
+            relief=tk.FLAT, padx=16, pady=4, cursor="hand2",
+        ).pack(pady=(0, 14))
+
+    def _open_phone_qr(self):
+        self.cam_mode_var.set("Điện thoại (QR)")
+        self._on_cam_mode_change()
+        srv = getattr(self, "phone_cam_server", None)
+        if getattr(self, "_active_cam_kind", "capture") == "phone_qr" and srv is not None and srv.is_running():
+            self._show_qr_dialog(srv.url)
+            return
+        self.start_camera()
+
     def _toggle_camera(self):
-        service = getattr(self, "camera_service", None)
+        service = self._active_camera_source()
         state = CAMERA_STATE_STOPPED
         if service is not None:
             try:
@@ -1597,6 +1688,50 @@ class ParkingWebcamApp:
             self.current_frame = None
         self.tk_live_img = None
         mode = self.cam_mode_var.get()
+        if mode == "Điện thoại (QR)":
+            if phone_cam_mod is None or not phone_cam_mod.HAS_CRYPTOGRAPHY:
+                self.status_var.set("Thiếu thư viện cryptography / phone_cam_server để mở camera QR.")
+                self.live_canvas.configure(image="", text="Thiếu thư viện cho camera QR.\nCài đặt: pip install qrcode cryptography")
+                self._set_camera_button(running=False)
+                return False
+            cap_service = getattr(self, "camera_service", None)
+            if cap_service is not None:
+                try:
+                    cap_service.stop()
+                except Exception:
+                    pass
+            srv = getattr(self, "phone_cam_server", None)
+            if srv is None:
+                srv = phone_cam_mod.PhoneCameraServer(cert_dir=DATA_DIR, mode_label=mode)
+                self.phone_cam_server = srv
+            try:
+                url = srv.start()
+            except Exception as exc:
+                self.status_var.set(f"Lỗi: Không mở được máy chủ camera QR: {exc}")
+                self.live_canvas.configure(image="", text=f"Không mở được camera QR:\n{exc}")
+                self._set_camera_button(running=False)
+                return False
+            self._active_cam_kind = "phone_qr"
+            self._set_camera_button(running=True)
+            self._cam_ui_state = CAMERA_STATE_OPENING
+            self.live_canvas.configure(
+                image="",
+                text="Quét mã QR bằng điện thoại để mở camera.\n(Bấm nút Mã QR nếu muốn hiện lại mã.)",
+            )
+            self.status_var.set("Đã tạo mã QR. Hãy quét bằng điện thoại và bấm Bật camera.")
+            self._show_qr_dialog(url)
+            return True
+
+        # Chuyen ve camera thong thuong -> tat may chu QR neu dang chay
+        self._close_qr_window()
+        qr_srv = getattr(self, "phone_cam_server", None)
+        if qr_srv is not None:
+            try:
+                qr_srv.stop()
+            except Exception:
+                pass
+        self._active_cam_kind = "capture"
+
         if mode == "Điện thoại (Wi-Fi)":
             source = self.wifi_url_var.get().strip()
             if not source or "192.168.1.x" in source:
@@ -1635,12 +1770,20 @@ class ParkingWebcamApp:
 
     def stop_camera(self):
         """Yeu cau dung camera (tra ve ngay; worker tu release capture cua no)."""
+        self._close_qr_window()
         service = getattr(self, "camera_service", None)
         if service is not None:
             try:
                 service.stop()
             except Exception:
                 pass
+        qr_srv = getattr(self, "phone_cam_server", None)
+        if qr_srv is not None:
+            try:
+                qr_srv.stop()
+            except Exception:
+                pass
+        self._active_cam_kind = "capture"
         with self.frame_lock:
             self.current_frame = None
         self.tk_live_img = None
@@ -1717,7 +1860,7 @@ class ParkingWebcamApp:
     def _update_live_frame(self):
         if self.closing:
             return
-        service = getattr(self, "camera_service", None)
+        service = self._active_camera_source()
         if service is not None:
             try:
                 snap = service.snapshot()
@@ -1839,6 +1982,13 @@ class ParkingWebcamApp:
             self._update_detection_ui(snapshot)
         model_state = summarize_detection_status(snapshot)
 
+        self._close_qr_window()
+        qr_srv = getattr(self, "phone_cam_server", None)
+        if qr_srv is not None:
+            try:
+                qr_srv.stop()
+            except Exception:
+                pass
         cam_service = getattr(self, "camera_service", None)
         cam_snap = None
         if cam_service is not None:
@@ -2560,6 +2710,13 @@ class ParkingWebcamApp:
         if self.closing:
             return
         self.closing = True
+        self._close_qr_window()
+        qr_srv = getattr(self, "phone_cam_server", None)
+        if qr_srv is not None:
+            try:
+                qr_srv.stop()
+            except Exception:
+                pass
         cam_service = getattr(self, "camera_service", None)
         if cam_service is not None:
             try:

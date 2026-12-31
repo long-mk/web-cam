@@ -1,3 +1,5 @@
 opencv-python>=4.8.0
 pyserial>=3.5
 Pillow>=9.0
+qrcode>=7.4
+cryptography>=41.0
